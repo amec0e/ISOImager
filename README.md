@@ -8,7 +8,8 @@ anything is erased.
 * **Write** an ISO to a USB stick and read it back to check it. Linux ISOs are copied byte for
   byte; Windows ISOs are written properly (FAT32 stick, install file over 4 GB split to fit).
 * **Verify** an ISO against a published SHA256, a SHA256SUMS file and/or a GPG signature.
-* **Create** an ISO from a folder, bootable when the folder has boot files.
+* **Create** an ISO from a folder, bootable when the folder has boot files, or from several files
+  and folders at once.
 * **Back up** a CD or DVD to an ISO.
 
 | Folder | For |

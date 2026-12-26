@@ -9,7 +9,8 @@
 #  verify  ISO [...]     check an ISO against a published checksum (a SHA256,
 #                        or a SHA256SUMS-style file) and/or a GPG signature,
 #                        or compare it with a USB stick it was written to.
-#  create  FOLDER ISO    make an ISO from a folder. It is bootable when the
+#  create  SOURCE... ISO make an ISO from a folder, or from several files and
+#                        folders. From one folder it is bootable when the
 #                        folder has boot files (isolinux, GRUB, Windows, EFI).
 #  backup  DRIVE ISO     copy a CD or DVD to an ISO and read it back to check it.
 #  info    ISO|DEVICE    what kind of ISO it is, how it boots, how it is written.
@@ -23,7 +24,7 @@ USER_LC_ALL=${LC_ALL:-}      # used by the menu
 export LC_ALL=C
 umask 022
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG=${0##*/}
 SS=512                      # sector size of USB sticks
 MiB=$((1024 * 1024))
@@ -44,6 +45,7 @@ FPRS=()
 FILES_CHECK=0               # verify: also check the ISO's own md5sum.txt etc.
 LABEL=""
 NO_BOOT=0
+KEEP_FOLDER=0               # create: one folder goes in as itself, not just its contents
 RESCUE=0
 TEMP_BASE=""
 POS=()
@@ -223,8 +225,12 @@ wait_part() {
 
 mount_dir() { # dev dir fstype options
     mkdir -p -- "$2"
-    mount -t "$3" -o "$4" -- "$1" "$2" 2>/dev/null || return 1
+    # recorded before mounting: a Ctrl-C that comes while mount runs takes
+    # effect right after it, and cleanup must then know about the mount
     MOUNTS+=("$2")
+    mount -t "$3" -o "$4" -- "$1" "$2" 2>/dev/null && return 0
+    unset 'MOUNTS[${#MOUNTS[@]}-1]'
+    return 1
 }
 
 umount_dir() {
@@ -358,6 +364,16 @@ allow_automount() {
 whole_disk() { # path -> canonical whole-disk device, or die
     local dev t ss
     dev=$(readlink -f -- "$1")
+    if [[ ! -b $dev && $1 == /dev/* ]]; then
+        # right after a stick was written its partitions are re-read, and for a
+        # moment their names are missing from /dev: wait for that to finish
+        settle
+        local try=0
+        while [[ ! -b $dev ]] && ((try++ < 15)); do
+            sleep 0.2
+            dev=$(readlink -f -- "$1")
+        done
+    fi
     [[ -b $dev ]] || die "$1 is not a block device"
     t=$(lsblk -dno TYPE -- "$dev" 2>/dev/null | head -n1)
     case $t in
@@ -698,14 +714,16 @@ gpg_prepare() { # import --key files, or the user's own and the distribution's k
         done
         return 0
     fi
-    # the person's own keyring (as that person, so nothing in it is changed)
-    uhome=$HOME
+    # the person's own keyring (as that person, so nothing in it is changed).
+    # HOME may be unset (a systemd service), so the home folder comes from passwd then.
+    uhome=${HOME:-}
+    [[ -n $uhome ]] || uhome=$(getent passwd "$EUID" | cut -d: -f6) || uhome=""
     [[ -n ${SUDO_USER:-} ]] && uhome=$(getent passwd "$SUDO_USER" | cut -d: -f6)
     if [[ -n $uhome && -d $uhome/.gnupg ]]; then
         if [[ -n ${SUDO_USER:-} && $EUID == 0 ]] && command -v runuser >/dev/null 2>&1; then
-            runuser -u "$SUDO_USER" -- gpg --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
+            runuser -u "$SUDO_USER" -- gpg --homedir "$uhome/.gnupg" --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
         else
-            gpg --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
+            gpg --homedir "$uhome/.gnupg" --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
         fi
         if [[ -s $WORKDIR/own.gpg ]]; then
             gpg --homedir "$GPG_HOME" --batch --quiet --import "$WORKDIR/own.gpg" >/dev/null 2>&1 && n=$((n + 1))
@@ -1010,8 +1028,8 @@ write_files() { # iso target   (the ISO is mounted on $WORKDIR/iso)
             fb=$(free_bytes "$base")
             ((fb > wsize * 2)) || die "${WIN_WIM##*/} must be converted before it can be split, which needs about $(hsize $((wsize * 2))) free in $base (there is $(hsize "${fb:-0}")).
    Free some space, or choose another folder with --tempdir DIR."
-            tmp=$(mktemp -d "$base/isoimager.XXXXXX")
-            TEMP_DIRS+=("$tmp")
+            TEMP_DIRS+=("$(mktemp -d "$base/isoimager.XXXXXX")")   # one step, so Ctrl-C can't come between
+            tmp=${TEMP_DIRS[-1]}
         fi
         info "${WIN_WIM##*/} is $(hsize "$wsize"), too big for FAT32: it will be split into ${SPLIT_MB} MiB parts (install.swm)"
     fi
@@ -1282,32 +1300,103 @@ compare_stick() { # iso device -> 0 if the stick holds the ISO
 }
 
 # ================================================================ create ==
+graft_esc() { # path -> the path for a -graft-points pathspec (\ and = escaped)
+    local g=${1//\\/\\\\}
+    printf '%s' "${g//=/\\=}"
+}
+
 cmd_create() {
-    ((${#POS[@]} == 2)) || die "usage: $PROG create FOLDER ISO [options]   (e.g. $PROG create ~/my-files ~/my-files.iso)"
+    ((${#POS[@]} >= 2)) || die "usage: $PROG create SOURCE... ISO [options]   (e.g. $PROG create ~/my-files ~/my-files.iso)"
     check_deps "${CORE_DEPS[@]}"
     make_workdir
-    local src out label win=0 big tool=xorriso
-    src=$(readlink -f -- "${POS[0]}")
-    [[ -d $src ]] || die "${POS[0]} is not a folder"
-    [[ -n $(find "$src" -mindepth 1 -print -quit 2>/dev/null) ]] || die "$src is empty"
-    out=$(readlink -m -- "${POS[1]}")
+    local src="" out label win=0 big="" tool=xorriso
+    local nsrc=$((${#POS[@]} - 1)) i a p kind name
+    local -a s_path=() s_kind=() s_name=() grafts=()
+    out=$(readlink -m -- "${POS[nsrc]}")
     [[ ${out,,} == *.iso ]] || out=$out.iso
     case $out in /dev/* | /proc/* | /sys/*) die "$out can't be used for an ISO file" ;; esac
     [[ -d ${out%/*} ]] || die "the folder ${out%/*} does not exist"
-    [[ $out == "$src"/* ]] && die "the ISO can't be saved inside the folder it is made from"
+
+    # What goes in: a file lands at the ISO's root under its own name, a folder
+    # as itself, and FOLDER/. as its contents. One folder alone gives its
+    # contents (as in 1.0), unless --keep-folder is given.
+    for ((i = 0; i < nsrc; i++)); do
+        a=${POS[i]}
+        [[ -n $a ]] || die "an empty name was given as a file or folder"
+        p=$(readlink -f -- "$a" 2>/dev/null) || p=""
+        [[ -n $p && -e $p ]] || die "$a does not exist"
+        if [[ $a == . || $a == */. ]]; then
+            kind=contents
+        elif [[ -d $p ]]; then
+            kind=folder
+        elif [[ -f $p ]]; then
+            kind="file"
+        else
+            die "$a is not a file or a folder"
+        fi
+        if [[ $kind != file ]]; then
+            [[ -d $p ]] || die "$a is not a folder"
+            [[ $out == "$p"/* ]] && die "the ISO can't be saved inside the folder $a, which goes into it"
+        else
+            [[ $out == "$p" ]] && die "the ISO can't replace $a, which goes into it"
+        fi
+        name=$(basename -- "$a")
+        [[ $name == .. ]] && name=$(basename -- "$p")
+        s_path+=("$p") s_kind+=("$kind") s_name+=("$name")
+    done
+    if ((nsrc == 1)) && [[ ${s_kind[0]} == contents || (${s_kind[0]} == folder && $KEEP_FOLDER == 0) ]]; then
+        src=${s_path[0]}
+        [[ -n $(find "$src" -mindepth 1 -print -quit 2>/dev/null) ]] || die "$src is empty"
+    else
+        # the names at the ISO's root must not clash (Windows sees the disc's
+        # Joliet names, where upper and lower case are the same)
+        local -A seen=()
+        local e key
+        for ((i = 0; i < nsrc; i++)); do
+            if [[ ${s_kind[i]} == contents ]]; then
+                while IFS= read -r -d '' e; do
+                    key=${e,,}
+                    [[ -z ${seen[$key]:-} ]] || die "two things would be called '$e' at the ISO's root: from ${seen[$key]} and from ${POS[i]}"
+                    seen[$key]=${POS[i]}
+                done < <(find "${s_path[i]}" -mindepth 1 -maxdepth 1 -printf '%f\0')
+            else
+                e=${s_name[i]}
+                [[ $e != / ]] || die "the whole system folder / can't go into an ISO"
+                key=${e,,}
+                [[ -z ${seen[$key]:-} ]] || die "two things would be called '$e' at the ISO's root: ${seen[$key]} and ${POS[i]}"
+                seen[$key]=${POS[i]}
+            fi
+        done
+        ((${#seen[@]})) || die "there is nothing to put in the ISO (the folders are empty)"
+    fi
     if [[ -e $out ]]; then
         ((OVERWRITE)) || die "$out already exists (add --overwrite to replace it)"
         [[ -f $out ]] || die "$out exists and is not a file"
     fi
-    local total fb ofs
-    total=$(tree_bytes "$src")
+    local total=0 nfiles=0 fb ofs
+    if [[ -n $src ]]; then
+        total=$(tree_bytes "$src")
+        nfiles=$(find "$src" -type f | wc -l)
+    else
+        for ((i = 0; i < nsrc; i++)); do
+            if [[ ${s_kind[i]} == file ]]; then
+                total=$((total + $(stat -c %s -- "${s_path[i]}")))
+                nfiles=$((nfiles + 1))
+            else
+                total=$((total + $(tree_bytes "${s_path[i]}")))
+                nfiles=$((nfiles + $(find "${s_path[i]}" -type f | wc -l)))
+            fi
+        done
+    fi
     fb=$(free_bytes "${out%/*}")
     ((fb > total + total / 20 + 16 * MiB)) || die "not enough free space for the ISO in ${out%/*}: it needs about $(hsize $((total + total / 20))), there is $(hsize "${fb:-0}")"
     ofs=$(fs_of_path "${out%/*}")
     case $ofs in vfat | msdos) ((total < FAT_MAX)) || die "${out%/*} is on FAT, which can't hold files over 4 GB. Save the ISO on another disk." ;; esac
 
-    windows_tree "$src" && win=1
-    big=$(find "$src" -type f -size +${FAT_MAX}c -print -quit)
+    if [[ -n $src ]]; then
+        windows_tree "$src" && win=1
+        big=$(find "$src" -type f -size +${FAT_MAX}c -print -quit)
+    fi
     if ((win)) && [[ -n $big ]]; then
         # Windows Setup reads big files from the disc's UDF filesystem
         tool=genisoimage
@@ -1320,36 +1409,47 @@ cmd_create() {
     # The disc label. Linux boot menus often find their disc by its label, so
     # an unpacked distribution ISO keeps working only with the original label.
     label=$LABEL
-    if [[ -z $label ]]; then
+    if [[ -z $label && -n $src ]]; then
         label=$(grep -rhoaE '(CDLABEL|archisolabel|isolabel)=[^ ]+' --include='*.cfg' --include='*.conf' -- "$src" 2>/dev/null |
             head -n1 | sed 's/^[^=]*=//; s/\\x20/ /g; s/["'\'']//g') || true
         [[ -n $label ]] && info "label '$label' found in the boot menu"
     fi
     if [[ -z $label ]]; then
-        label=$(basename -- "$src" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9_\n' '_' | cut -c1-32)
+        if [[ -n $src ]]; then label=$(basename -- "$src"); else label=$(basename -- "$out" | sed 's/\.[iI][sS][oO]$//'); fi
+        label=$(printf '%s\n' "$label" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9_\n' '_' | cut -c1-32)
     fi
     ((${#label} <= 32)) || die "the label can have at most 32 characters ('$label' has ${#label})"
 
-    step "Making $out from $src"
-    info "$(find "$src" -type f | wc -l) files, $(hsize "$total"), label '$label'"
     local args=() boot_desc=""
-    if ((!NO_BOOT)); then
-        create_boot_args "$src" "$win" "$tool"
-        args=("${BOOT_ARGS[@]}")
-        boot_desc=$BOOT_DESC
+    if [[ -n $src ]]; then
+        step "Making $out from $src"
+        if ((!NO_BOOT)); then
+            create_boot_args "$src" "$win" "$tool"
+            args=("${BOOT_ARGS[@]}")
+            boot_desc=$BOOT_DESC
+        fi
+        grafts=("/=$(graft_esc "$src")")
+    else
+        step "Making $out from $nsrc $( ((nsrc == 1)) && echo item || echo items)"
+        for ((i = 0; i < nsrc; i++)); do
+            case ${s_kind[i]} in
+                contents) info "the contents of ${s_path[i]}"; grafts+=("/=$(graft_esc "${s_path[i]}")") ;;
+                folder) info "the folder ${s_path[i]} as /${s_name[i]}"; grafts+=("/$(graft_esc "${s_name[i]}")=$(graft_esc "${s_path[i]}")") ;;
+                file) info "the file ${s_path[i]} as /${s_name[i]}"; grafts+=("/$(graft_esc "${s_name[i]}")=$(graft_esc "${s_path[i]}")") ;;
+            esac
+        done
     fi
+    info "$nfiles files, $(hsize "$total"), label '$label'"
 
     PARTIAL=$out.part
     rm -f -- "$PARTIAL"
-    local rc=0 gsrc
-    gsrc=${src//\\/\\\\}       # "/=FOLDER" pathspec: \ and = must be escaped
-    gsrc=${gsrc//=/\\=}
+    local rc=0
     if [[ $tool == xorriso ]]; then
         xorriso -as mkisofs -o "$PARTIAL" -V "$label" -input-charset UTF-8 -r -J -joliet-long -iso-level 3 --md5 \
-            "${args[@]}" -graft-points "/=$gsrc" ${BOOT_GRAFT:+"$BOOT_GRAFT"} >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
+            "${args[@]}" -graft-points "${grafts[@]}" ${BOOT_GRAFT:+"$BOOT_GRAFT"} >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
     else
         "$tool" -o "$PARTIAL" -V "$label" -input-charset utf-8 -r -J -joliet-long -iso-level 3 -udf -allow-limited-size \
-            -D -N -relaxed-filenames "${args[@]}" -graft-points "/=$gsrc" >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
+            -D -N -relaxed-filenames "${args[@]}" -graft-points "${grafts[@]}" >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
     fi
     if ((rc != 0)); then
         grep -viE 'UPDATE|^xorriso : NOTE|^\s*$' "$WORKDIR/mkiso.log" | tail -n 15 | sed 's/^/      /' >&2
@@ -1366,13 +1466,12 @@ cmd_create() {
             grep -iE 'mismatch|sorry|failure' "$WORKDIR/check.log" | head -n 10 | sed 's/^/      /' >&2
             die "the new ISO did not pass its checksum check"
         fi
-        local n_src n_iso
-        n_src=$(find "$src" -type f | wc -l)
+        local n_src=$nfiles n_iso
         n_iso=$(xorriso -indev "$PARTIAL" -find / -type f -- 2>/dev/null | grep -c "^'/" || true)
         [[ -n $BOOT_GRAFT ]] && n_iso=$((n_iso - 1))
         # a boot catalog left in the folder (from an unpacked ISO) is replaced by the new one
-        [[ -n $BOOT_CAT && -f $src/$BOOT_CAT ]] && n_src=$((n_src - 1))
-        ((n_iso == n_src)) || die "the ISO has $n_iso files, the folder $n_src"
+        [[ -n $src && -n $BOOT_CAT && -f $src/$BOOT_CAT ]] && n_src=$((n_src - 1))
+        ((n_iso == n_src)) || die "the ISO has $n_iso files, the source $n_src"
         ok "all $n_src files are in the ISO"
     elif ((EUID == 0)) && grep -qw udf /proc/filesystems 2>/dev/null || { ((EUID == 0)) && modprobe udf 2>/dev/null; }; then
         mount_iso "$PARTIAL" "$WORKDIR/iso"
@@ -1397,7 +1496,13 @@ cmd_create() {
     printf '%s  %s\n' "$sha" "${out##*/}" >"$out.sha256"
     chown_to_user "$out" "$out.sha256"
     step "Done - $out ($(hsize "$(stat -c %s -- "$out")"))"
-    if ((NO_BOOT)); then info "not bootable (--no-boot)"; else info "boots: ${boot_desc:-no (the folder has no boot files)}"; fi
+    if [[ -z $src ]]; then
+        info "not bootable (only an ISO made from the contents of one folder can boot)"
+    elif ((NO_BOOT)); then
+        info "not bootable (--no-boot)"
+    else
+        info "boots: ${boot_desc:-no (the folder has no boot files)}"
+    fi
     info "SHA-256 $sha (also in ${out##*/}.sha256)"
     summary_warnings
 }
@@ -1705,8 +1810,9 @@ cmd_info() {
     else
         info "USB boot:   not as a byte-for-byte copy (no partition table)"
     fi
-    if ((EUID == 0)); then
-        mount_iso "$iso" "$WORKDIR/iso"
+    if ((EUID == 0)) && ! mount_iso "$iso" "$WORKDIR/iso" try; then
+        info "(could not look inside: is the udf/isofs kernel module missing?)"
+    elif ((EUID == 0)); then
         local k
         if windows_tree "$WORKDIR/iso"; then
             info "kind:       Windows$( [[ -n $WIN_WIM ]] && echo ", ${WIN_WIM##*/} $(hsize "$(stat -c %s -- "$WIN_WIM")")")"
@@ -2226,7 +2332,7 @@ Usage:
   sudo $PROG write  ISO DEVICE     [--check SHA256|SUMSFILE] [--no-verify] [--dd] [--yes] [--force]
        $PROG verify ISO [CHECKSUM|SUMSFILE] [SIGNATURE] [KEYFILE] [DEVICE]
                                    [--sig FILE] [--key FILE] [--fingerprint FPR] [--files]
-       $PROG create FOLDER ISO     [--label NAME] [--no-boot] [--overwrite]
+       $PROG create SOURCE... ISO  [--label NAME] [--no-boot] [--keep-folder] [--overwrite]
   sudo $PROG backup DRIVE ISO      [--rescue] [--no-verify] [--overwrite]
        $PROG info   ISO|DEVICE
        $PROG list
@@ -2264,17 +2370,26 @@ verify   Checks the ISO. Give any of these, in any order; the kind of each file 
                              md5sum.txt / sha256sum.txt (needs sudo)
          With nothing to compare, it prints the ISO's SHA256.
 
-create   Makes an ISO from a folder (Rock Ridge + Joliet; ISO 9660 level 3, so files
-         over 4 GB work). It boots when the folder has boot files: isolinux, GRUB
+create   Makes an ISO from files and folders (Rock Ridge + Joliet; ISO 9660 level 3,
+         so files over 4 GB work). The last name is the ISO; every SOURCE before it
+         goes to the ISO's root:
+           FILE              as a file of the same name
+           FOLDER            as a folder of the same name, with everything in it
+           FOLDER/.          only what is inside the folder
+         A single FOLDER on its own gives only what is inside it (the disc is that
+         folder), unless --keep-folder is given. Two things with the same name at
+         the root (upper and lower case count as the same) are refused.
+         An ISO made from one folder boots when it has boot files: isolinux, GRUB
          (boot/grub/i386-pc/eltorito.img), an EFI image, or EFI/BOOT/BOOT*.EFI (a
          UEFI image is made from it), and Windows (boot/etfsboot.com,
          efi/microsoft/boot/efisys.bin). Linux trees also get USB boot code. The
          label is taken from the boot menu (CDLABEL=, archisolabel=) when it names
-         one, else from the folder name. Every file is checked in the new ISO, and
-         ISO.sha256 is written next to it. Windows trees with files over 4 GB get a
-         UDF filesystem (with genisoimage).
+         one, else from the folder name (from the ISO's name for several sources).
+         Every file is checked in the new ISO, and ISO.sha256 is written next to
+         it. Windows trees with files over 4 GB get a UDF filesystem (genisoimage).
            --label NAME      disc label (up to 32 characters)
            --no-boot         a plain data disc
+           --keep-folder     with a single FOLDER, put the folder itself at the root
            --overwrite       replace an existing ISO
 
 backup   Copies a data CD/DVD to an ISO (exactly the size the disc says it has),
@@ -2310,6 +2425,7 @@ parse_opts() {
             --label) [[ $# -ge 2 ]] || die "--label needs a name"; LABEL=$2; shift 2 ;;
             --label=*) LABEL=${1#*=}; shift ;;
             --no-boot) NO_BOOT=1; shift ;;
+            --keep-folder) KEEP_FOLDER=1; shift ;;
             --rescue) RESCUE=1; shift ;;
             --tempdir) [[ $# -ge 2 ]] || die "--tempdir needs a folder"; TEMP_BASE=$2; shift 2 ;;
             --tempdir=*) TEMP_BASE=${1#*=}; shift ;;

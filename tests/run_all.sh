@@ -5,6 +5,7 @@
 #                    grub-pc-bin gddrescue python3
 # Only loop devices (files in WORKDIR) are written to; no real disk is touched.
 # Usage: run_all.sh WORKDIR [--big]   (prints PASS/FAIL lines)
+#   It also works with HOME unset (env -u HOME run_all.sh ...), as from a systemd service.
 #   --big  also writes Windows ISOs with a 4.2 GB install.wim and install.esd
 #          (needs about 30 GB of free space and takes a while)
 set -u
@@ -75,8 +76,37 @@ ok "create: plain data disc (--no-boot)" create "$L" "$W/iso/data.iso" --no-boot
 bad "create: refuses to replace an ISO" "already exists" create "$L" "$W/iso/data.iso"
 ok "create: --overwrite replaces it" create "$L" "$W/iso/data.iso" --no-boot --overwrite
 bad "create: refuses an ISO inside the folder" "inside the folder" create "$L" "$L/x.iso"
-bad "create: refuses a missing folder" "not a folder" create "$W/nope" "$W/out/x.iso"
+bad "create: refuses a missing folder" "does not exist" create "$W/nope" "$W/out/x.iso"
 bad "create: refuses a 33-character label" "at most 32" create "$L" "$W/out/x.iso" --label 123456789012345678901234567890123
+# several files and folders in one ISO
+M=$W/ms
+mkdir -p "$M/a/sub" "$M/b" "$M/e=q\d" "$M/c"
+echo 1 >"$M/a/x.txt"; echo 2 >"$M/a/sub/y"; echo 3 >"$M/b/z"; echo 4 >"$M/f.txt"; echo 5 >"$M/e=q\d/w"; echo 6 >"$M/c/F.TXT"
+ln -sf f.txt "$M/link.txt"
+isolist() { xorriso -indev "$1" -find / -- 2>/dev/null | grep "^'/" | sort | paste -sd' '; }
+ok "create: several files and folders" create "$M/a" "$M/b" "$M/f.txt" "$M/link.txt" "$M/e=q\d" "$W/out/multi.iso"
+has "create: several -> not bootable, says why" "not bootable \(only an ISO made from the contents of one folder"
+[[ $(isolist "$W/out/multi.iso") == "'/' '/a' '/a/sub' '/a/sub/y' '/a/x.txt' '/b' '/b/z' '/e=q\d' '/e=q\d/w' '/f.txt' '/link.txt'" ]] &&
+    pass "create: each one at the root under its own name" || { fail "create: several (layout)"; isolist "$W/out/multi.iso"; }
+[[ $(blkid -p -o value -s LABEL "$W/out/multi.iso") == MULTI ]] && pass "create: label from the ISO's name" || fail "create: several (label)"
+ok "create: FOLDER/. puts only its contents at the root" create "$M/a/." "$M/f.txt" "$W/out/multi2.iso"
+[[ $(isolist "$W/out/multi2.iso") == "'/' '/f.txt' '/sub' '/sub/y' '/x.txt'" ]] &&
+    pass "create: contents and a file side by side" || { fail "create: FOLDER/. (layout)"; isolist "$W/out/multi2.iso"; }
+ok "create: one folder alone -> its contents (as before)" create "$M/a" "$W/out/one.iso"
+[[ $(isolist "$W/out/one.iso") == "'/' '/sub' '/sub/y' '/x.txt'" ]] && pass "create: one folder layout" || fail "create: one folder (layout)"
+ok "create: one folder with --keep-folder" create "$M/a" "$W/out/keep.iso" --keep-folder
+[[ $(isolist "$W/out/keep.iso") == "'/' '/a' '/a/sub' '/a/sub/y' '/a/x.txt'" ]] && pass "create: --keep-folder layout" || fail "create: --keep-folder (layout)"
+ok "create: a single file" create "$M/f.txt" "$W/out/file.iso"
+echo 7 >"$M/my fïle ü.txt"
+ok "create: a name with spaces and accents" create "$M/my fïle ü.txt" "$M/b" "$W/out/names.iso"
+[[ $(isolist "$W/out/names.iso") == "'/' '/b' '/b/z' '/my fïle ü.txt'" ]] && pass "create: that name kept" || { fail "create: name (layout)"; isolist "$W/out/names.iso"; }
+bad "create: refuses two things with the same name" "would be called 'sub'" create "$M/a/." "$M/a/sub" "$W/out/x.iso"
+bad "create: same name in other case refused too" "would be called 'F.TXT'" create "$M/f.txt" "$M/c/F.TXT" "$W/out/x.iso"
+bad "create: refuses a device as a source" "not a file or a folder" create "$M/f.txt" /dev/null "$W/out/x.iso"
+bad "create: refuses the ISO inside a source folder" "inside the folder" create "$M/f.txt" "$M/b" "$M/b/x.iso"
+[[ ! -e $W/out/x.iso ]] && pass "create: nothing made when refused" || fail "create: refused but made"
+ok "create: a Linux tree and a file -> data disc" create "$L" "$M/f.txt" "$W/out/mixed.iso"
+has "create: mixed is not bootable" "not bootable"
 clean_state && pass "create: nothing left behind" || fail "create: leftovers"
 
 echo "== verify"
@@ -124,6 +154,12 @@ ok "verify: signature of the ISO itself" verify "$LI" "$W/gpg/linux.iso.sig" "$W
 ok "verify: --fingerprint matches" verify "$LI" "$W/gpg/SHA256SUMS" "$W/gpg/SHA256SUMS.gpg" "$W/gpg/key.asc" --fingerprint "$FPR"
 bad "verify: --fingerprint of another key" "NOT made with the key" verify "$LI" "$W/gpg/SHA256SUMS" "$W/gpg/SHA256SUMS.gpg" "$W/gpg/key.asc" "$W/gpg/else.asc" --fingerprint "$FPR2"
 bad "verify: key not known" "not in the keys used" verify "$LI" "$W/gpg/SHA256SUMS" "$W/gpg/SHA256SUMS.gpg" "$W/gpg/else.asc"
+# HOME is not set when run from a systemd service
+if env -u HOME "$S" verify "$LI" "$W/gpg/SHA256SUMS" "$W/gpg/SHA256SUMS.gpg" >"$W/last.log" 2>&1; then rc=0; else rc=$?; fi
+((rc == 3)) && grep -q "not in the keys used" "$W/last.log" && ! grep -q "unbound variable" "$W/last.log" &&
+    pass "verify: signature without HOME set (own and distribution keys)" || { fail "verify: without HOME (exit $rc)"; tail -n 5 "$W/last.log"; }
+env -u HOME "$S" verify "$LI" "$W/gpg/SHA256SUMS" "$W/gpg/SHA256SUMS.gpg" "$W/gpg/key.asc" >"$W/last.log" 2>&1 &&
+    pass "verify: signature and key without HOME set" || { fail "verify: key without HOME"; tail -n 5 "$W/last.log"; }
 mkdir -p "$W/gpg/tampered"
 sed '1s/^./0/' "$W/gpg/SHA256SUMS" >"$W/gpg/tampered/SHA256SUMS"
 cmp -s "$W/gpg/SHA256SUMS" "$W/gpg/tampered/SHA256SUMS" && sed -i '1s/^./1/' "$W/gpg/tampered/SHA256SUMS"

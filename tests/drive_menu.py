@@ -19,6 +19,9 @@ ansi = re.compile(rb'\x1b\[[0-9;?]*[A-Za-z]')
 
 pid, fd = pty.fork()
 if pid == 0:
+    # a test run started in the background has Ctrl-C ignored, and the program
+    # would inherit that; a person at a terminal always has it working
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.execvp(cmd[0], cmd)
 
 out = open(log, 'wb')

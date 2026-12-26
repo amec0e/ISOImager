@@ -6,7 +6,8 @@ works from a recovery system.
 
 * **write**: put an ISO on a USB stick, then read it back to check it
 * **verify**: check an ISO against a published checksum and/or GPG signature
-* **create**: make an ISO from a folder, bootable when the folder has boot files
+* **create**: make an ISO from a folder (bootable when the folder has boot files), or from
+  several files and folders at once
 * **backup**: copy a CD or DVD to an ISO, and read the disc again to check it
 
 ## Install
@@ -45,6 +46,7 @@ isoimager list                                          # find the stick, e.g. /
 sudo isoimager write ubuntu.iso /dev/sdb --check SHA256SUMS
 isoimager verify ubuntu.iso SHA256SUMS SHA256SUMS.gpg
 isoimager create ~/my-files ~/my-files.iso
+isoimager create ~/photos ~/notes.txt ~/backup.iso      # several files and folders
 sudo isoimager backup /dev/sr0 ~/old-disc.iso
 isoimager info ubuntu.iso
 ```
@@ -123,13 +125,36 @@ With nothing to compare, it prints the ISO's SHA-256.
 ### create
 
 ```
-isoimager create FOLDER ISO [--label NAME] [--no-boot] [--overwrite]
+isoimager create SOURCE... ISO [--label NAME] [--no-boot] [--keep-folder] [--overwrite]
 ```
 
 Makes an ISO 9660 image with Rock Ridge (Linux names and permissions) and Joliet (Windows names).
 Files over 4 GB work (ISO level 3). It does not need root.
 
-It is **bootable** when the folder has boot files, for example an unpacked distribution ISO:
+The last name is the ISO to make. Every SOURCE before it goes to the ISO's root:
+
+| SOURCE | In the ISO |
+| --- | --- |
+| `FILE` | the file, under its own name |
+| `FOLDER` | the folder, under its own name, with everything in it |
+| `FOLDER/.` | only what is inside the folder |
+
+A single `FOLDER` on its own is the exception: the ISO holds what is inside it, so the disc *is*
+that folder (as in 1.0). Add `--keep-folder` to put the folder itself at the root instead. So:
+
+```bash
+isoimager create ~/music music.iso                      # /album1, /album2, ...
+isoimager create ~/music music.iso --keep-folder        # /music/album1, ...
+isoimager create ~/music/. ~/cover.jpg music.iso        # /album1, /album2, /cover.jpg
+isoimager create ~/music ~/cover.jpg music.iso          # /music/album1, /cover.jpg
+```
+
+Two things with the same name at the root are refused, also when they differ only in upper and
+lower case (Windows would see them as the same). A file given as a link is stored as the file it
+points to, under the link's name.
+
+It is **bootable** when it is made from one folder that has boot files, for example an unpacked
+distribution ISO (an ISO made from several sources is a plain data disc):
 * BIOS: `isolinux.bin` (isolinux/syslinux), GRUB's `boot/grub/i386-pc/eltorito.img`
 * UEFI: an EFI boot image in the folder (`boot/grub/efi.img`, `images/efiboot.img`, ...), or else
   one is made from the folder's `EFI/BOOT/BOOT*.EFI` files (needs mtools)
@@ -139,10 +164,11 @@ It is **bootable** when the folder has boot files, for example an unpacked distr
   over 4 GB gets a UDF filesystem (made with genisoimage), like Microsoft's own ISOs.
 
 Linux boot menus often find their disc by its label. If the folder's boot menu names one
-(`CDLABEL=`, `archisolabel=`), that label is used, otherwise the folder name. `--label` sets it.
+(`CDLABEL=`, `archisolabel=`), that label is used, otherwise the folder name (the ISO's name when
+it is made from several sources). `--label` sets it.
 
 After writing it checks the new ISO: the MD5 of every file is compared with what was read from
-the folder, and the file count must match. It writes `ISO.sha256` next to the ISO. If anything
+the sources, and the file count must match. It writes `ISO.sha256` next to the ISO. If anything
 fails, the unfinished ISO is deleted.
 
 ### backup
@@ -177,7 +203,10 @@ else is an unexpected failure, and the failing command is printed.
 
 Version 1.0.0, in an Ubuntu 26.04 virtual machine (the base of Linux Mint 27; kernel 7.0, xorriso
 1.5.6, wimlib 1.14) with an emulated USB stick and an emulated DVD drive, plus the test script in
-[`../tests/run_all.sh`](../tests/run_all.sh) with loop devices as sticks:
+[`../tests/run_all.sh`](../tests/run_all.sh) with loop devices as sticks. Version 1.1.0 ran the
+whole test script again with HOME unset, as it is when ISOImager runs from a systemd service, with
+new tests for `create` from several files and folders (layout, `FOLDER/.`, `--keep-folder`, clashing
+names, names with spaces, `=` and `\`):
 
 * **write**: the real Ubuntu 26.04.1 server ISO, checked against Ubuntu's `SHA256SUMS` before
   writing and read back. Test Windows ISOs with a 4.2 GB `install.wim` (two editions) and a solid
