@@ -1,0 +1,2356 @@
+#!/usr/bin/env bash
+#
+#  isoimager - write, check, make and back up ISO images on Linux
+#
+#  write   ISO DEVICE    put an ISO on a USB stick, then read it back to check
+#                        it. Linux ISOs are copied byte for byte. Windows ISOs
+#                        get a FAT32 partition with the files copied onto it;
+#                        an install.wim/.esd over 4 GB is split to fit FAT32.
+#  verify  ISO [...]     check an ISO against a published checksum (a SHA256,
+#                        or a SHA256SUMS-style file) and/or a GPG signature,
+#                        or compare it with a USB stick it was written to.
+#  create  FOLDER ISO    make an ISO from a folder. It is bootable when the
+#                        folder has boot files (isolinux, GRUB, Windows, EFI).
+#  backup  DRIVE ISO     copy a CD or DVD to an ISO and read it back to check it.
+#  info    ISO|DEVICE    what kind of ISO it is, how it boots, how it is written.
+#  list                  list USB sticks and CD/DVD drives.
+#  menu                  choose all of this from a menu (also: no command).
+#
+#  Run "isoimager --help" for all options.
+#
+set -Eeuo pipefail
+USER_LC_ALL=${LC_ALL:-}      # used by the menu
+export LC_ALL=C
+umask 022
+
+VERSION="1.0.0"
+PROG=${0##*/}
+SS=512                      # sector size of USB sticks
+MiB=$((1024 * 1024))
+GiB=$((1024 * MiB))
+FAT_MAX=4294967295          # biggest file FAT32 can hold (4 GiB - 1 byte)
+SPLIT_MB=3800               # size of the install.swm parts, in MiB
+
+# ----------------------------------------------------------------- options --
+ASSUME_YES=0
+FORCE=0
+NO_VERIFY=0
+OVERWRITE=0
+METHOD=auto                 # write: auto, dd (byte for byte) or files (Windows)
+CHECK=""                    # write: published checksum or checksum file
+SIGS=()
+KEYS=()
+FPRS=()
+FILES_CHECK=0               # verify: also check the ISO's own md5sum.txt etc.
+LABEL=""
+NO_BOOT=0
+RESCUE=0
+TEMP_BASE=""
+POS=()
+
+# ------------------------------------------------------------------ output --
+if [[ -t 2 ]]; then
+    C_R=$'\e[1;31m' C_Y=$'\e[1;33m' C_G=$'\e[1;32m' C_B=$'\e[1m' C_0=$'\e[0m'
+else
+    C_R='' C_Y='' C_G='' C_B='' C_0=''
+fi
+WARNINGS=()
+step() { printf '\n%s== %s%s\n' "$C_B" "$*" "$C_0" >&2; }
+info() { printf '   %s\n' "$*" >&2; }
+ok()   { printf '   %sOK%s %s\n' "$C_G" "$C_0" "$*" >&2; }
+warn() { printf '%sWARNING:%s %s\n' "$C_Y" "$C_0" "$*" >&2; WARNINGS+=("$*"); }
+die()  { printf '%sERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 3; }   # 3 = handled error
+
+hsize() { numfmt --to=iec-i --suffix=B --format='%.2f' -- "$1" 2>/dev/null || echo "$1 bytes"; }
+
+# ---------------------------------------------------------------- cleanup --
+# Everything we set up is recorded here and undone on exit, also on errors
+# and Ctrl-C: our mounts, loop devices, the udev rule, temp files.
+MOUNTS=()
+LOOPS=()
+UDEV_RULE=""
+WORKDIR=""
+TEMP_DIRS=()                # big temporary folders (Windows install.esd conversion)
+PARTIAL=""                  # unfinished output file, deleted on failure
+PARTIAL_EXTRA=()            # other unfinished files, deleted on failure
+KEEP_PARTIAL=0
+LOOP_PENDING="" LOOP_PRE=""   # file being attached to a loop device right now
+
+cleanup() {
+    local rc=$? i m
+    set +e
+    trap - EXIT INT TERM HUP ERR
+    for ((i = ${#MOUNTS[@]} - 1; i >= 0; i--)); do
+        m=${MOUNTS[i]}
+        if mountpoint -q -- "$m" 2>/dev/null; then
+            umount -- "$m" 2>/dev/null || umount -l -- "$m" 2>/dev/null
+        fi
+    done
+    for ((i = ${#LOOPS[@]} - 1; i >= 0; i--)); do
+        losetup -d "${LOOPS[i]}" 2>/dev/null
+    done
+    if [[ -n $LOOP_PENDING ]]; then
+        for m in $(losetup -n -O NAME -j "$LOOP_PENDING" 2>/dev/null); do
+            grep -qxF -- "$m" <<<"$LOOP_PRE" || losetup -d "$m" 2>/dev/null
+        done
+    fi
+    allow_automount
+    for m in "${TEMP_DIRS[@]}"; do [[ -d $m ]] && rm -rf --one-file-system -- "$m"; done
+    if [[ -n $WORKDIR && -d $WORKDIR ]]; then
+        if grep -qF -- "$WORKDIR" <<<"$(findmnt -rn -o TARGET 2>/dev/null)"; then
+            echo "note: leaving $WORKDIR in place (something is still mounted there)" >&2
+        else
+            rm -rf --one-file-system -- "$WORKDIR"
+        fi
+    fi
+    if ((rc != 0)); then
+        if [[ -n $PARTIAL && -e $PARTIAL ]]; then
+            if ((KEEP_PARTIAL)); then
+                echo "The unfinished image was kept: $PARTIAL" >&2
+            else
+                rm -f -- "$PARTIAL"
+                echo "The unfinished image file was removed." >&2
+            fi
+        fi
+        for m in "${PARTIAL_EXTRA[@]}"; do rm -f -- "$m"; done
+        printf '%s%s failed (exit code %s).%s\n' "$C_R" "$PROG" "$rc" "$C_0" >&2
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'echo >&2; warn "Interrupted."; exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+trap 'rc_=$?; ((rc_ == 3)) || printf "%s(unexpected failure, exit %s, at line %s: %s)%s\n" "$C_R" "$rc_" "$LINENO" "$BASH_COMMAND" "$C_0" >&2' ERR
+
+make_workdir() {
+    [[ -n $WORKDIR ]] && return 0
+    WORKDIR=$(mktemp -d /tmp/isoimager.XXXXXX)
+}
+
+# ------------------------------------------------------------------ checks --
+require_root() {
+    ((EUID == 0)) || die "this needs root. Run: sudo $PROG $*"
+}
+
+pkg_of() { # program -> Debian/Ubuntu package
+    case $1 in
+        xorriso) echo xorriso ;;
+        genisoimage) echo genisoimage ;;
+        wimlib-imagex) echo wimtools ;;
+        mkfs.vfat | fsck.fat) echo dosfstools ;;
+        mcopy | mmd) echo mtools ;;
+        sfdisk) echo fdisk ;;
+        gpg) echo gnupg ;;
+        ddrescue | ddrescuelog) echo gddrescue ;;
+        tar) echo tar ;;
+        *) echo util-linux coreutils ;;
+    esac
+}
+
+check_deps() {
+    local missing=() pkgs=() c
+    for c in "$@"; do
+        command -v "$c" >/dev/null 2>&1 && continue
+        missing+=("$c")
+        pkgs+=($(pkg_of "$c"))
+    done
+    if ((${#missing[@]})); then
+        die "missing programs: ${missing[*]}
+   On Linux Mint / Debian / Ubuntu / Raspberry Pi OS install them with:
+   sudo apt install $(printf '%s\n' "${pkgs[@]}" | sort -u | xargs)"
+    fi
+}
+CORE_DEPS=(lsblk blkid blockdev losetup findmnt mount umount mountpoint dd stat
+           sha256sum awk sed sort find xargs numfmt mktemp sync head od)
+
+confirm() { # question -> 0 if yes
+    ((ASSUME_YES)) && return 0
+    local ans
+    { : </dev/tty; } 2>/dev/null || die "cannot ask for confirmation (no terminal). Re-run with --yes if you are sure."
+    read -r -p "$1 [y/N] " ans </dev/tty || return 1
+    [[ $ans == [yY] || $ans == [yY][eE][sS] ]]
+}
+
+settle() { command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=10 >/dev/null 2>&1; return 0; }
+
+chown_to_user() {
+    [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]] && chown "$SUDO_UID:$SUDO_GID" -- "$@" 2>/dev/null
+    return 0
+}
+
+free_bytes() { df -P -B1 -- "$1" 2>/dev/null | awk 'NR==2{print $4}'; }
+fs_of_path() { findmnt -rn -o FSTYPE -T "$1" 2>/dev/null | head -n1; }
+
+# The size of the files in a folder (apparent sizes, like on a disc)
+tree_bytes() { find "$1" -type f -printf '%s\n' 2>/dev/null | awk '{s+=$1} END{printf "%.0f\n", s}'; }
+
+# --------------------------------------------------------- block devices --
+# Partition device (e.g. /dev/sdb1, /dev/mmcblk0p1, /dev/loop3p1) of DISK number NR.
+part_dev() {
+    local base=${1##*/} p
+    for p in /sys/class/block/"$base"/"$base"*; do
+        [[ -r $p/partition ]] || continue
+        if [[ $(<"$p/partition") == "$2" ]]; then
+            echo "/dev/${p##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+reread_partitions() {
+    blockdev --rereadpt "$1" >/dev/null 2>&1 || partx -u -- "$1" >/dev/null 2>&1 || true
+    settle
+}
+
+# Wait until partition NR of DISK shows up in /dev (prints its name).
+wait_part() {
+    local disk=$1 nr=$2 try p
+    for ((try = 0; try < 60; try++)); do
+        if p=$(part_dev "$disk" "$nr") && [[ -b $p ]]; then
+            echo "$p"
+            return 0
+        fi
+        if ((try == 10 || try == 30)); then
+            partx -a -- "$disk" >/dev/null 2>&1 || true
+            partx -u -- "$disk" >/dev/null 2>&1 || true
+        fi
+        sleep 0.2
+    done
+    die "partition $nr of $disk did not show up in /dev"
+}
+
+mount_dir() { # dev dir fstype options
+    mkdir -p -- "$2"
+    mount -t "$3" -o "$4" -- "$1" "$2" 2>/dev/null || return 1
+    MOUNTS+=("$2")
+}
+
+umount_dir() {
+    local dir=$1 i
+    umount -- "$dir" || die "could not unmount $dir"
+    for i in "${!MOUNTS[@]}"; do [[ ${MOUNTS[i]} == "$dir" ]] && unset 'MOUNTS[i]'; done
+    MOUNTS=("${MOUNTS[@]}")
+}
+
+# /dev/sdX of a mount source (follows LVM, LUKS, RAID down to the disk)
+disks_of_dev() {
+    local dev=$1
+    [[ -b $dev ]] || return 0
+    lsblk -nrspo NAME,TYPE -- "$dev" 2>/dev/null | awk '$2=="disk" || $2=="loop" {print $1}'
+}
+
+system_disks() {
+    local t mm src
+    {
+        for t in / /boot /boot/firmware /boot/efi /usr /var /home; do
+            mm=$(findmnt -rn -o MAJ:MIN --mountpoint "$t" 2>/dev/null | head -n1) || true
+            if [[ -n $mm && -e /sys/dev/block/$mm ]]; then
+                disks_of_dev "/dev/$(basename "$(readlink -f "/sys/dev/block/$mm")")"
+            fi
+            src=$(findmnt -rnv -o SOURCE --mountpoint "$t" 2>/dev/null | head -n1) || true
+            [[ -n $src ]] && disks_of_dev "$src"
+        done
+        if command -v swapon >/dev/null 2>&1; then
+            swapon --show=NAME --noheadings --raw 2>/dev/null | while read -r src; do disks_of_dev "$src"; done
+        fi
+    } | sort -u
+}
+
+is_system_disk() { local s; s=$(system_disks); grep -qxF -- "$1" <<<"$s"; }
+
+# disk holding the filesystem that contains PATH
+disk_of_path() {
+    local mm
+    mm=$(findmnt -rn -o MAJ:MIN -T "$1" 2>/dev/null | head -n1) || true
+    [[ -n $mm && -e /sys/dev/block/$mm ]] || return 0
+    disks_of_dev "/dev/$(basename "$(readlink -f "/sys/dev/block/$mm")")"
+}
+
+# Lines "device<TAB>mountpoint<TAB>options" for everything mounted from DISK.
+list_mounts() {
+    local d
+    lsblk -nrpo NAME -- "$1" | while read -r d; do
+        { findmnt -rn -o SOURCE,TARGET,OPTIONS -S "$d" 2>/dev/null || true; } | awk -v OFS='\t' '{print $1,$2,$3}'
+    done
+    return 0
+}
+
+check_not_busy() { # disk
+    local d t
+    while read -r d t; do
+        case $t in disk | part | loop) ;; *) die "$1 is in use by $d ($t: LVM / encryption / RAID). Stop that first." ;; esac
+    done < <(lsblk -nrpo NAME,TYPE -- "$1")
+    if command -v swapon >/dev/null 2>&1; then
+        while read -r d; do
+            [[ -z $d ]] && continue
+            grep -qxF -- "$d" <<<"$(lsblk -nrpo NAME -- "$1")" && die "$d on $1 is in use as swap (swapoff it first)"
+        done < <(swapon --show=NAME --noheadings --raw 2>/dev/null)
+    fi
+    return 0
+}
+
+unmount_disk() {
+    local d try
+    for d in $(lsblk -nrpo NAME -- "$1" | tac); do
+        for ((try = 0; try < 20; try++)); do
+            findmnt -rn -S "$d" >/dev/null 2>&1 || break
+            umount -- "$d" 2>/dev/null || { sleep 0.5; umount -- "$d" || die "could not unmount $d"; }
+        done
+    done
+    [[ -z $(list_mounts "$1") ]] || die "something on $1 is still mounted"
+}
+
+# Keep desktop auto-mounters away from the stick and from our loop devices
+# while we work. New partitions appear whenever a partition table is (re)read,
+# and a desktop would mount them in the middle of the job. UDISKS_IGNORE hides
+# the devices from udisks/gvfs altogether; the softer UDISKS_AUTO=0 is not
+# enough, because XFCE (thunar-volman) does not honour it. The rule lives in
+# /run only and is removed again on exit.
+udev_active() { command -v udevadm >/dev/null 2>&1 && [[ -S /run/udev/control || -S /run/udev/io.systemd.Udev ]]; }
+
+udev_refresh() { # devices: let udev (and so udisks) look at them again
+    local d
+    for d in "$@"; do [[ -b $d ]] && udevadm trigger --action=change --name-match="$d" >/dev/null 2>&1; done
+    settle
+}
+
+AUTOMOUNT_DISK=""
+block_automount() { # [disk]   (without a disk: only loop devices)
+    udev_active || return 0
+    local base=${1:-} part
+    base=${base##*/}
+    mkdir -p /run/udev/rules.d
+    UDEV_RULE=/run/udev/rules.d/99-isoimager-$$.rules
+    {
+        echo 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"'
+        if [[ -n $base ]]; then
+            part="${base}[0-9]*"
+            [[ $base == *[0-9] ]] && part="${base}p[0-9]*"
+            echo "SUBSYSTEM==\"block\", KERNEL==\"$base|$part\", ENV{UDISKS_IGNORE}=\"1\", ENV{UDISKS_AUTO}=\"0\""
+        fi
+    } >"$UDEV_RULE"
+    udevadm control --reload >/dev/null 2>&1 || true
+    if [[ -n $base ]]; then
+        AUTOMOUNT_DISK=$1
+        # shellcheck disable=SC2046
+        udev_refresh $(lsblk -nrpo NAME -- "$1")
+        sleep 1         # give udisks and the desktop a moment to drop the stick
+    fi
+}
+
+allow_automount() {
+    [[ -n $UDEV_RULE ]] || return 0
+    rm -f -- "$UDEV_RULE"
+    UDEV_RULE=""
+    udevadm control --reload >/dev/null 2>&1 || true
+    if [[ -n $AUTOMOUNT_DISK && -b $AUTOMOUNT_DISK ]]; then
+        # "change", not "add": the stick shows up in the file manager again
+        # but is not auto-mounted
+        # shellcheck disable=SC2046
+        udev_refresh $(lsblk -nrpo NAME -- "$AUTOMOUNT_DISK" 2>/dev/null)
+    fi
+    AUTOMOUNT_DISK=""
+    return 0
+}
+
+whole_disk() { # path -> canonical whole-disk device, or die
+    local dev t ss
+    dev=$(readlink -f -- "$1")
+    [[ -b $dev ]] || die "$1 is not a block device"
+    t=$(lsblk -dno TYPE -- "$dev" 2>/dev/null | head -n1)
+    case $t in
+        disk | loop) ;;
+        part) die "$1 is a partition. Give the whole stick, e.g. /dev/sdb (not /dev/sdb1)." ;;
+        rom) die "$1 is a CD/DVD drive. ISOs are written to USB sticks; to copy a disc use: $PROG backup $1 FILE.iso" ;;
+        *) die "$1 is a '$t' device, not a whole disk" ;;
+    esac
+    ss=$(blockdev --getss "$dev")
+    ((ss == SS)) || die "$dev has $ss-byte sectors; only 512-byte sectors are supported"
+    echo "$dev"
+}
+
+describe_disk() {
+    lsblk -o NAME,SIZE,TYPE,TRAN,RM,MODEL,LABEL,FSTYPE,MOUNTPOINT -- "$1" >&2 || true
+}
+
+# Refuse targets that must never be erased. Sets T_SIZE and T_TRAN.
+T_SIZE=0 T_TRAN=""
+check_target() { # disk iso_file need_bytes
+    local target=$1 iso=$2 need=$3 isodisk
+    step "Target: $target"
+    describe_disk "$target"
+    is_system_disk "$target" && die "$target is a disk this computer is running from. Refusing to overwrite it."
+    isodisk=$(disk_of_path "$iso")
+    if [[ -n $isodisk ]] && grep -qxF -- "$target" <<<"$isodisk"; then die "the ISO file is stored on $target itself"; fi
+    check_not_busy "$target"
+    T_SIZE=$(blockdev --getsize64 "$target")
+    T_TRAN=$(lsblk -dno TRAN -- "$target" 2>/dev/null | xargs || true)
+    ((T_SIZE > 0)) || die "$target has no medium (size 0)"
+    ((T_SIZE >= need)) || die "$target ($(hsize "$T_SIZE")) is too small: it needs $(hsize "$need")."
+    if ((!FORCE)); then
+        case $T_TRAN in sata | ata | nvme | sas)
+            die "$target is a $T_TRAN disk, not a USB stick. If you are really sure, add --force." ;;
+        esac
+        ((T_SIZE <= 2 * 1024 * GiB)) || die "$target is $(hsize "$T_SIZE") - bigger than any normal USB stick. If you are really sure, add --force."
+    fi
+}
+
+# Unmount the stick's partitions (asks), then make the user type its name.
+confirm_erase() { # disk
+    local target=$1 mounts ans
+    block_automount "$target"
+    mounts=$(list_mounts "$target")
+    if [[ -n $mounts ]]; then
+        info "These partitions of $target are mounted:"
+        sed 's/^/      /' <<<"$mounts" >&2
+        confirm "Unmount them?" || die "cannot write to a mounted stick"
+        unmount_disk "$target"
+    fi
+    printf '\n%s!!! ALL DATA ON %s (%s, %s%s) WILL BE ERASED !!!%s\n' "$C_R" "$target" "$(hsize "$T_SIZE")" \
+        "$(lsblk -dno MODEL -- "$target" 2>/dev/null | xargs)" "${T_TRAN:+, $T_TRAN}" "$C_0" >&2
+    if ((!ASSUME_YES)); then
+        { : </dev/tty; } 2>/dev/null || die "cannot ask for confirmation (no terminal). Re-run with --yes if you are sure."
+        read -r -p "Type the device name '${target##*/}' to continue: " ans </dev/tty || die "aborted"
+        [[ $ans == "${target##*/}" || $ans == "$target" ]] || die "aborted - nothing was written"
+    fi
+    # last look: it may have been mounted while we waited for the answer
+    [[ -z $(list_mounts "$target") ]] || unmount_disk "$target"
+}
+
+drop_caches() { # [device]
+    [[ -n ${1:-} ]] && blockdev --flushbufs "$1" 2>/dev/null
+    sync
+    echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+}
+
+# --------------------------------------------------------------- hashing --
+DD_B=""
+detect_dd() {
+    if dd if=/dev/zero of=/dev/null bs=4096 count=8B skip=0B status=none 2>/dev/null; then DD_B=1; else DD_B=0; fi
+}
+
+# sha256 of the first LEN bytes of a file/device
+sha_prefix() { # file len
+    local st=none
+    (($2 > 256 * MiB)) && [[ -t 2 ]] && st=progress
+    [[ -n $DD_B ]] || detect_dd
+    if ((DD_B)); then
+        dd if="$1" bs=4M iflag=fullblock count="${2}B" status=$st | sha256sum | awk '{print $1}'
+    else
+        dd if="$1" bs=4M iflag=fullblock,count_bytes count="$2" status=$st | sha256sum | awk '{print $1}'
+    fi
+}
+
+algo_of_hash() { # hex -> md5|sha1|sha224|sha256|sha384|sha512, or nothing
+    case ${#1} in
+        32) echo md5 ;; 40) echo sha1 ;; 56) echo sha224 ;;
+        64) echo sha256 ;; 96) echo sha384 ;; 128) echo sha512 ;;
+    esac
+}
+
+hash_file() { # algo file -> hex (shows progress for big files)
+    local st=none
+    (($(stat -c %s -- "$2") > 256 * MiB)) && [[ -t 2 ]] && st=progress
+    dd if="$2" bs=4M status=$st | "${1}sum" | awk '{print $1}'
+}
+
+is_hex_hash() { [[ $1 =~ ^[0-9a-fA-F]+$ && -n $(algo_of_hash "$1") ]]; }
+
+# ------------------------------------------------------------- ISO files --
+# Stops unless FILE looks like an ISO image. Sets ISO_SIZE, ISO_FS, ISO_LABEL.
+ISO_SIZE=0 ISO_FS="" ISO_LABEL=""
+check_iso() { # file
+    local f=$1 magic
+    [[ -e $f ]] || die "$f does not exist"
+    [[ -f $f ]] || die "$f is not a file"
+    [[ -r $f ]] || die "cannot read $f"
+    ISO_SIZE=$(stat -c %s -- "$f")
+    ((ISO_SIZE > 0)) || die "$f is empty"
+    magic=$(head -c 6 -- "$f" | od -An -tx1 | tr -d ' \n')
+    case $magic in
+        1f8b*) die "$f is gzip-compressed. Unpack it first (gunzip)." ;;
+        fd377a585a00) die "$f is xz-compressed. Unpack it first (unxz)." ;;
+        28b52ffd*) die "$f is zstd-compressed. Unpack it first (unzstd)." ;;
+        425a68*) die "$f is bzip2-compressed. Unpack it first (bunzip2)." ;;
+        504b0304*) die "$f is a .zip archive. Unpack it first and use the .iso inside." ;;
+        377abcaf271c) die "$f is a .7z archive. Unpack it first and use the .iso inside." ;;
+    esac
+    ISO_FS=$(blkid -p -o value -s TYPE -- "$f" 2>/dev/null || true)
+    ISO_LABEL=$(blkid -p -o value -s LABEL -- "$f" 2>/dev/null || true)
+    if [[ $ISO_FS != iso9660 && $ISO_FS != udf ]]; then
+        # blkid may name another filesystem first on unusual hybrids
+        if [[ $(dd if="$f" bs=1 skip=32769 count=5 status=none 2>/dev/null) == CD001 ]]; then
+            ISO_FS=iso9660
+        else
+            die "$f does not look like an ISO image (found: '${ISO_FS:-nothing}').
+   For Raspberry Pi .img disk images use sdimager."
+        fi
+    fi
+    ((ISO_SIZE % 2048 == 0)) || warn "$f is not a multiple of 2048 bytes - it may be incomplete"
+}
+
+# Does the ISO have a partition table (MBR or GPT), so it can boot from a USB stick?
+iso_is_hybrid() { # file
+    local sig parts gpt
+    sig=$(od -An -tx1 -j510 -N2 -- "$1" | tr -d ' \n')
+    gpt=$(od -An -tx1 -j512 -N8 -- "$1" | tr -d ' \n')
+    [[ $gpt == 4546492050415254 ]] && return 0     # "EFI PART"
+    [[ $sig == 55aa ]] || return 1
+    # at least one partition entry with a type
+    parts=$(od -An -tx1 -j446 -N64 -- "$1" | tr -s ' \n' ' ' | awk '{for(i=5;i<=64;i+=16) if($i!="00") f=1} END{print f+0}')
+    [[ $parts == 1 ]]
+}
+
+# Case-insensitive path lookup inside a folder: prints the real path.
+ci_path() { # base relative/path
+    local cur=$1 part next
+    local IFS=/
+    for part in $2; do
+        [[ -n $part ]] || continue
+        next=$(find "$cur" -mindepth 1 -maxdepth 1 -iname "$part" -print -quit 2>/dev/null)
+        [[ -n $next ]] || return 1
+        cur=$next
+    done
+    printf '%s\n' "$cur"
+}
+
+# A Windows install/PE tree? Sets WIN_WIM to install.wim/.esd (or "").
+WIN_WIM=""
+windows_tree() { # folder
+    local d=$1 s
+    WIN_WIM=""
+    s=$(ci_path "$d" sources) && [[ -d $s ]] || return 1
+    ci_path "$d" bootmgr >/dev/null || ci_path "$d" efi/microsoft/boot >/dev/null || return 1
+    WIN_WIM=$(ci_path "$s" install.wim) || WIN_WIM=$(ci_path "$s" install.esd) || WIN_WIM=""
+    [[ -n $WIN_WIM ]] && return 0
+    ci_path "$s" boot.wim >/dev/null || ci_path "$s" install.swm >/dev/null
+}
+
+efi_loader() { # folder -> path of EFI/BOOT/BOOT*.EFI (first found)
+    local e
+    e=$(ci_path "$1" efi/boot) || return 1
+    find "$e" -mindepth 1 -maxdepth 1 -type f -iname 'boot*.efi' -print -quit 2>/dev/null | grep . || return 1
+}
+
+linux_tree() { # folder -> a word naming the kind of Linux tree, if it is one
+    local d=$1 n
+    for n in casper live arch LiveOS images/pxeboot boot/grub isolinux syslinux boot/syslinux .disk; do
+        ci_path "$d" "$n" >/dev/null && { echo "$n"; return 0; }
+    done
+    return 1
+}
+
+ISO_MNT="" ISO_LOOP=""
+mount_iso() { # file dir [try]  (read-only; with "try" it returns 1 instead of stopping)
+    local f=$1 dir=$2 t types
+    [[ -n $UDEV_RULE ]] || block_automount
+    # if Ctrl-C comes while losetup runs, the loop device is not recorded yet:
+    # cleanup then finds it by its file
+    LOOP_PRE=$(losetup -n -O NAME -j "$f" 2>/dev/null || true)
+    LOOP_PENDING=$f
+    ISO_LOOP=$(losetup -f -r --show -- "$f") || die "could not attach $f to a loop device"
+    LOOPS+=("$ISO_LOOP")
+    LOOP_PENDING=""
+    settle
+    types=$(blkid -p -o value -s TYPE -- "$f" 2>/dev/null || true)
+    for t in $types udf iso9660; do
+        if mount_dir "$ISO_LOOP" "$dir" "$t" ro; then
+            ISO_MNT=$dir
+            return 0
+        fi
+    done
+    if [[ ${3:-} == try ]]; then
+        umount_iso
+        return 1
+    fi
+    die "could not mount $f (iso9660/udf). Is the ISO damaged, or is the udf/isofs kernel module missing?"
+}
+
+umount_iso() {
+    [[ -n $ISO_MNT ]] && umount_dir "$ISO_MNT"
+    if [[ -n $ISO_LOOP ]]; then
+        losetup -d "$ISO_LOOP" 2>/dev/null || true
+        local i
+        for i in "${!LOOPS[@]}"; do [[ ${LOOPS[i]} == "$ISO_LOOP" ]] && unset 'LOOPS[i]'; done
+        LOOPS=("${LOOPS[@]}")
+    fi
+    ISO_MNT="" ISO_LOOP=""
+}
+
+# El Torito boot entries of an ISO, as "BIOS" / "UEFI" words (needs xorriso)
+eltorito() { # file
+    command -v xorriso >/dev/null 2>&1 || return 0
+    xorriso -indev "$1" -report_el_torito plain 2>/dev/null |
+        awk '/^El Torito boot img/ {for(i=1;i<=NF;i++) if($i=="BIOS"||$i=="UEFI") print $i}' | sort -u | xargs
+}
+
+# ------------------------------------------------------ checksums, GPG --
+# Kind of a file given to verify: sums, sig, key or unknown
+classify_file() { # file
+    local first b
+    first=$(head -c 64 -- "$1" 2>/dev/null | tr -d '\0' | head -n1)
+    case $first in
+        "-----BEGIN PGP SIGNATURE-----"*) echo sig; return ;;
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----"*) echo key; return ;;
+        "-----BEGIN PGP SIGNED MESSAGE-----"*) echo sums; return ;;
+    esac
+    b=$(head -c 1 -- "$1" | od -An -tx1 | tr -d ' \n')
+    case $b in
+        88 | 89 | 8a | c2) echo sig; return ;;
+        98 | 99 | 9a | c6) echo key; return ;;
+    esac
+    if grep -qaiE '^[[:space:]]*(\\?[0-9a-f]{32,128}([[:space:]]|$)|(MD5|SHA1|SHA224|SHA256|SHA384|SHA512) ?\(.*\) ?= ?[0-9a-f]+)' -- "$1" 2>/dev/null; then
+        echo sums
+    else
+        echo unknown
+    fi
+}
+
+is_clearsigned() { [[ $(head -c 34 -- "$1" 2>/dev/null) == "-----BEGIN PGP SIGNED MESSAGE-----" ]]; }
+
+# The signed text of a clear-signed file (without checking the signature)
+clearsigned_body() { # file
+    awk 'st==0 && /^-----BEGIN PGP SIGNED MESSAGE-----/ {st=1; next}
+         st==1 && /^[[:space:]]*$/ {st=2; next}
+         st==1 {next}
+         st==2 && /^-----BEGIN PGP SIGNATURE-----/ {exit}
+         st==2 {sub(/^- /, ""); print}' "$1"
+}
+
+# Find the checksum for NAME in a checksum file. Sets EXP_ALGO, EXP_HASH, EXP_NOTE.
+EXP_ALGO="" EXP_HASH="" EXP_NOTE=""
+sums_lookup() { # textfile name
+    local file=$1 name=$2 best
+    # lines: algo<TAB>hash<TAB>name
+    best=$(awk -v want="$name" '
+        function base(p) { sub(/^\*/, "", p); gsub(/\\/, "/", p); sub(/.*\//, "", p); return p }
+        function alg(h) { l=length(h); return l==32?"md5":l==40?"sha1":l==56?"sha224":l==64?"sha256":l==96?"sha384":l==128?"sha512":"" }
+        function rank(a) { return a=="sha512"?6:a=="sha384"?5:a=="sha256"?4:a=="sha224"?3:a=="sha1"?2:1 }
+        { sub(/\r$/, ""); line=$0; sub(/^[[:space:]]+/, "", line) }
+        match(line, /^(MD5|SHA1|SHA224|SHA256|SHA384|SHA512) ?\(.*\) ?= ?[0-9A-Fa-f]+$/) {
+            a=tolower(substr(line, 1, index(line, "(") - 1)); gsub(/ /, "", a)
+            n=substr(line, index(line, "(") + 1); n=substr(n, 1, match(n, /\) ?= ?[0-9A-Fa-f]+$/) - 1)
+            h=line; sub(/.*= ?/, "", h)
+            if (alg(h) == a) { cnt++; A[cnt]=a; H[cnt]=h; N[cnt]=base(n) }
+            next
+        }
+        match(line, /^\\?[0-9A-Fa-f]+([ \t]+\*?|$)/) {
+            if (substr(line, 1, 1) == "\\") line=substr(line, 2)
+            h=line; sub(/[ \t].*/, "", h); a=alg(h); if (a == "") next
+            n=substr(line, length(h) + 1); sub(/^[ \t]+/, "", n)
+            cnt++; A[cnt]=a; H[cnt]=h; N[cnt]=base(n)
+        }
+        END {
+            bi=0
+            for (i = 1; i <= cnt; i++) if (N[i] == want && (bi == 0 || rank(A[i]) > rank(A[bi]))) bi=i
+            if (bi) { print "match\t" A[bi] "\t" tolower(H[bi]) "\t" N[bi]; exit }
+            if (cnt == 1) { print "only\t" A[1] "\t" tolower(H[1]) "\t" N[1]; exit }
+            printf "none\t%d", cnt
+            for (i = 1; i <= cnt && i <= 12; i++) printf "\t%s", N[i]
+            print ""
+        }' "$file")
+    local kind a h n
+    IFS=$'\t' read -r kind a h n <<<"$best"
+    case $kind in
+        match) EXP_ALGO=$a EXP_HASH=$h EXP_NOTE="" ;;
+        only)
+            EXP_ALGO=$a EXP_HASH=$h
+            if [[ -n $n && $n != "$name" ]]; then EXP_NOTE="the checksum file has one entry, for '$n'"; else EXP_NOTE=""; fi
+            ;;
+        *)
+            local listed
+            listed=$(cut -f3- <<<"$best" | tr '\t' '\n' | sed '/^$/d' | paste -sd, | sed 's/,/, /g')
+            if [[ $a == 0 ]]; then die "no checksums found in $3"; fi
+            die "$3 has no checksum for '$name'. It lists: ${listed:-?}"
+            ;;
+    esac
+}
+
+# Expected checksum from a hex string or a checksum file (no signature check)
+expected_from() { # hash-or-file iso
+    local arg=$1 iso=$2
+    if [[ -f $arg ]]; then
+        local txt
+        make_workdir
+        txt=$WORKDIR/sums.txt
+        if is_clearsigned "$arg"; then clearsigned_body "$arg" >"$txt"; else cat -- "$arg" >"$txt"; fi
+        sums_lookup "$txt" "${iso##*/}" "$arg"
+    elif is_hex_hash "$arg"; then
+        EXP_ALGO=$(algo_of_hash "$arg") EXP_HASH=${arg,,} EXP_NOTE=""
+    else
+        die "'$arg' is neither a checksum nor a checksum file"
+    fi
+}
+
+GPG_HOME=""
+gpg_prepare() { # import --key files, or the user's own and the distribution's keys
+    local k n=0 uhome
+    make_workdir
+    GPG_HOME=$WORKDIR/gnupg
+    mkdir -p -m 700 "$GPG_HOME"
+    if ((${#KEYS[@]})); then
+        for k in "${KEYS[@]}"; do
+            [[ -f $k ]] || die "key file $k does not exist"
+            gpg --homedir "$GPG_HOME" --batch --quiet --import -- "$k" >/dev/null 2>&1 ||
+                die "$k is not a public key file gpg can read"
+        done
+        return 0
+    fi
+    # the person's own keyring (as that person, so nothing in it is changed)
+    uhome=$HOME
+    [[ -n ${SUDO_USER:-} ]] && uhome=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+    if [[ -n $uhome && -d $uhome/.gnupg ]]; then
+        if [[ -n ${SUDO_USER:-} && $EUID == 0 ]] && command -v runuser >/dev/null 2>&1; then
+            runuser -u "$SUDO_USER" -- gpg --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
+        else
+            gpg --batch --quiet --export 2>/dev/null >"$WORKDIR/own.gpg" || true
+        fi
+        if [[ -s $WORKDIR/own.gpg ]]; then
+            gpg --homedir "$GPG_HOME" --batch --quiet --import "$WORKDIR/own.gpg" >/dev/null 2>&1 && n=$((n + 1))
+        fi
+    fi
+    # keys of the distribution this computer runs (Ubuntu's ISO key is in ubuntu-archive-keyring)
+    for k in /usr/share/keyrings/ubuntu-archive-keyring.gpg /usr/share/keyrings/debian-archive-keyring.gpg \
+        /usr/share/keyrings/linuxmint-keyring.gpg; do
+        [[ -r $k ]] || continue
+        gpg --homedir "$GPG_HOME" --batch --quiet --import -- "$k" >/dev/null 2>&1 && n=$((n + 1))
+    done
+    return 0
+}
+
+# Check a signature. Prints what it found; returns 0 for a good signature.
+# For a clear-signed file, the signed text is written to OUT.
+gpg_check() { # sigfile datafile|"" out
+    local sig=$1 data=$2 out=${3:-} st rc=0 fpr
+    st=$WORKDIR/gpg.status
+    if [[ -n $data ]]; then
+        gpg --homedir "$GPG_HOME" --batch --no-auto-key-retrieve --trust-model always \
+            --status-file "$st" --verify -- "$sig" "$data" >"$WORKDIR/gpg.out" 2>&1 || rc=$?
+    else
+        gpg --homedir "$GPG_HOME" --batch --no-auto-key-retrieve --trust-model always \
+            --status-file "$st" --yes --output "$out" --decrypt -- "$sig" >"$WORKDIR/gpg.out" 2>&1 || rc=$?
+    fi
+    [[ -f $st ]] || : >"$st"
+    if grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG)' "$st"; then
+        grep -E '^\[GNUPG:\] (BADSIG|REVKEYSIG)' "$st" | sed 's/^\[GNUPG:\] /      /' >&2
+        if grep -q '^\[GNUPG:\] BADSIG' "$st"; then
+            info "BAD signature: the signed file was changed after it was signed."
+        else
+            info "the key that made this signature has been revoked by its owner."
+        fi
+        return 1
+    fi
+    if ! grep -q '^\[GNUPG:\] VALIDSIG' "$st"; then
+        local kid
+        kid=$(awk '$2=="NO_PUBKEY"{print $3; exit} $2=="ERRSIG"{print $3; exit}' "$st")
+        if [[ -n $kid ]]; then
+            info "the key that signed it (ID $kid) is not in the keys used for the check."
+            info "Download the publisher's public key from their website and add it with --key FILE."
+        else
+            info "gpg could not check the signature:"
+            sed 's/^/      /' "$WORKDIR/gpg.out" >&2
+        fi
+        return 2
+    fi
+    local fprs="" uid line
+    while read -r line; do
+        # VALIDSIG <signing-fpr> ... <primary-fpr>
+        set -- $line
+        fprs+=" $3 ${12:-}"
+        fpr=${12:-$3}
+        uid=$(gpg --homedir "$GPG_HOME" --batch --with-colons --list-keys -- "$fpr" 2>/dev/null | awk -F: '$1=="uid"{print $10; exit}')
+        ok "good signature from \"${uid:-?}\""
+        info "key fingerprint: $(sed 's/.\{4\}/& /g; s/ $//' <<<"$fpr")"
+    done < <(grep '^\[GNUPG:\] VALIDSIG' "$st")
+    grep -q '^\[GNUPG:\] EXPKEYSIG' "$st" && warn "the signing key has expired since (normal for older releases)"
+    grep -q '^\[GNUPG:\] EXPSIG' "$st" && warn "the signature itself has expired"
+    if ((${#FPRS[@]})); then
+        local f hit=0
+        for f in "${FPRS[@]}"; do
+            f=${f// /}
+            f=${f^^}
+            [[ ${#f} -ge 16 ]] || die "--fingerprint needs at least 16 hex digits (the full fingerprint is best)"
+            for line in $fprs; do [[ ${line^^} == *"$f" ]] && hit=1; done
+        done
+        if ((hit)); then
+            ok "the key matches the fingerprint you gave"
+        else
+            info "the signature is good, but it was NOT made with the key fingerprint you gave."
+            return 1
+        fi
+    else
+        info "Make sure this is the publisher's key: compare the fingerprint with the one on their website."
+    fi
+    return 0
+}
+
+# --------------------------------------------- compare a stick with an ISO --
+# "sha256  ./path" lines for every file below DIR (path in lower case, because
+# FAT does not care about case), sorted.
+tree_hashes() { # dir out [file to leave out]
+    local dir=$1 out=$2 skip=${3:-}
+    (
+        cd -- "$dir" || exit 1
+        if [[ -n $skip ]]; then
+            find . -type f ! -path "./$skip" -print0
+        else
+            find . -type f -print0
+        fi | sort -z | xargs -0r sha256sum
+    ) | awk '{ if (substr($0,1,1) == "\\") $0 = substr($0,2); print substr($0,1,64) "  " tolower(substr($0,67)) }' |
+        sort -k2 >"$out"
+}
+
+# Check the files on a stick written with the file method against the ISO.
+compare_files() { # isodir stickdir
+    local src=$1 dst=$2 rel="" sdir split=0 n
+    windows_tree "$src" || true
+    if [[ -n $WIN_WIM && $(stat -c %s -- "$WIN_WIM") -gt $FAT_MAX ]]; then
+        split=1
+        rel=${WIN_WIM#"$src"/}
+        sdir=${rel%/*}
+        sdir=${sdir,,}
+    fi
+    n=$(find "$src" -type f | wc -l)
+    info "comparing $n files ($(hsize "$(tree_bytes "$src")")) - this reads everything back from the stick"
+    tree_hashes "$src" "$WORKDIR/src.sums" "$rel"
+    tree_hashes "$dst" "$WORKDIR/dst.all"
+    if ((split)); then
+        grep -vE "^[0-9a-f]{64}  \./${sdir}/install[0-9]*\.swm\$" "$WORKDIR/dst.all" >"$WORKDIR/dst.sums" || true
+    else
+        cp "$WORKDIR/dst.all" "$WORKDIR/dst.sums"
+    fi
+    if ! cmp -s "$WORKDIR/src.sums" "$WORKDIR/dst.sums"; then
+        info "differences (< ISO, > stick):"
+        diff "$WORKDIR/src.sums" "$WORKDIR/dst.sums" | grep '^[<>]' | head -n 20 | sed 's/^/      /' >&2 || true
+        return 1
+    fi
+    ok "all $((n - split)) files are identical to the ISO"
+    if ((split)); then
+        local swm parts
+        swm=$(ci_path "$dst" "${rel%/*}/install.swm") || { info "install.swm is missing on the stick"; return 1; }
+        parts=$(find "${swm%/*}" -maxdepth 1 -type f -iname 'install*.swm' | wc -l)
+        info "checking the split ${WIN_WIM##*/} ($parts parts) with wimlib"
+        if ! wimlib-imagex verify "$swm" --ref="${swm%/*}/install*.swm" >"$WORKDIR/wimverify.log" 2>&1; then
+            tr '\r' '\n' <"$WORKDIR/wimverify.log" | grep -v '^Verifying file data' | tail -n 5 | sed 's/^/      /' >&2
+            info "the split install image on the stick is damaged"
+            return 1
+        fi
+        wim_summary "$WIN_WIM" >"$WORKDIR/wim.src"
+        wim_summary "$swm" >"$WORKDIR/wim.dst"
+        if ! cmp -s "$WORKDIR/wim.src" "$WORKDIR/wim.dst"; then
+            info "the split install image does not hold the same Windows editions as the ISO's:"
+            diff "$WORKDIR/wim.src" "$WORKDIR/wim.dst" | grep '^[<>]' | head -n 10 | sed 's/^/      /' >&2 || true
+            return 1
+        fi
+        ok "the $parts install.swm parts are complete and hold the same $(grep -c '^Name' "$WORKDIR/wim.src") edition(s) as the ISO"
+    fi
+    return 0
+}
+
+# Windows editions in a WIM: name and size of each image
+wim_summary() { # wim (for a split image: its first part)
+    wimlib-imagex info "$@" 2>/dev/null | awk -F'[[:space:]]*:[[:space:]]*' '
+        /^Image Count/ {print "Images: " $2}
+        /^Index/ {print "Index: " $2}
+        /^Name/ {print "Name: " $2}
+        /^Total Bytes/ {print "Bytes: " $2}'
+}
+
+# ================================================================= write ==
+cmd_write() {
+    ((${#POS[@]} == 2)) || die "usage: $PROG write ISO DEVICE [options]   (e.g. sudo $PROG write ubuntu.iso /dev/sdb)"
+    require_root write
+    check_deps "${CORE_DEPS[@]}" wipefs tee mkfifo
+    detect_dd
+    make_workdir
+    local iso target
+    iso=$(readlink -f -- "${POS[0]}")
+    check_iso "$iso"
+    target=$(whole_disk "${POS[1]}")
+
+    step "ISO: $iso"
+    info "size $(hsize "$ISO_SIZE"), $ISO_FS, label '${ISO_LABEL:-}'"
+    local kind=linux method
+    if ! mount_iso "$iso" "$WORKDIR/iso" try; then
+        kind=other
+        warn "could not look inside the ISO (is the udf/isofs kernel module missing?), so it is treated as a Linux ISO and copied byte for byte"
+        [[ $METHOD != files ]] || die "the files of the ISO can't be read, so --files is not possible"
+    elif windows_tree "$WORKDIR/iso"; then
+        kind=windows
+        info "this is a Windows ISO${WIN_WIM:+ (${WIN_WIM##*/} $(hsize "$(stat -c %s -- "$WIN_WIM")"))}"
+    elif linux_tree "$WORKDIR/iso" >/dev/null; then
+        info "this is a Linux ISO"
+    else
+        kind=other
+    fi
+    case $METHOD in
+        auto) if [[ $kind == windows ]]; then method=files; else method=dd; fi ;;
+        dd) method=dd ;;
+        files)
+            [[ $kind == windows ]] || die "--files is only for Windows ISOs. Other ISOs are written byte for byte."
+            method=files ;;
+    esac
+    local hybrid=0
+    iso_is_hybrid "$iso" && hybrid=1
+    if [[ $method == dd ]]; then
+        if [[ $kind == windows ]]; then
+            warn "a Windows ISO copied byte for byte does not boot from a USB stick. Leave out --dd to have it written properly."
+        elif ((!hybrid)); then
+            warn "this ISO has no partition table, so it is made for CDs/DVDs and may not boot from a USB stick."
+            confirm "Write it anyway?" || die "nothing was written"
+        fi
+        info "method: byte-for-byte copy"
+    else
+        info "method: FAT32 partition with the ISO's files"
+    fi
+
+    # the published checksum, if one was given: known before anything is erased
+    local exp_algo="" exp_hash=""
+    if [[ -n $CHECK ]]; then
+        expected_from "$CHECK" "$iso"
+        exp_algo=$EXP_ALGO exp_hash=$EXP_HASH
+        [[ -n $EXP_NOTE ]] && info "note: $EXP_NOTE"
+        step "Checking the ISO against the published $exp_algo checksum"
+        local h
+        h=$(hash_file "$exp_algo" "$iso")
+        [[ $h == "$exp_hash" ]] || die "the ISO does NOT match the published checksum.
+   expected: $exp_hash
+   ISO:      $h
+   The download is damaged or not the file you think. Nothing was written."
+        ok "the ISO matches the published $exp_algo checksum"
+    fi
+
+    if [[ $method == dd ]]; then
+        umount_iso
+        check_target "$target" "$iso" "$ISO_SIZE"
+        confirm_erase "$target"
+        write_dd "$iso" "$target" "$exp_algo" "$exp_hash"
+    else
+        write_files "$iso" "$target"
+    fi
+    sync
+    if [[ -n $UDEV_RULE ]]; then
+        # XFCE mounts a new partition 5 seconds after it appeared: let that
+        # pass while the stick is still hidden, so it stays unmounted
+        sleep 7
+        allow_automount
+    fi
+    step "Done - $target is ready. You can remove it."
+    summary_warnings
+}
+
+write_dd() { # iso target expected_algo expected_hash
+    local iso=$1 target=$2 ealgo=$3 ehash=$4
+    step "Writing $(hsize "$ISO_SIZE") to $target"
+    wipefs -a -f -q -- "$target" >/dev/null 2>&1 || true
+    local fifo=$WORKDIR/hash.fifo hpid wsha t0=$SECONDS st=none ps=()
+    mkfifo "$fifo"
+    sha256sum <"$fifo" >"$WORKDIR/hash.out" &
+    hpid=$!
+    [[ -t 2 ]] && st=progress
+    dd if="$iso" bs=4M status=none | tee "$fifo" | dd of="$target" bs=4M iflag=fullblock conv=fsync status=$st || ps=("${PIPESTATUS[@]}")
+    if ((${#ps[@]})); then
+        wait "$hpid" || true
+        ((ps[0] == 0)) || die "could not read $iso to the end. The stick is NOT usable."
+        die "writing to $target failed (stick removed, write-protected, faulty or fake stick?). The stick is NOT usable."
+    fi
+    wait "$hpid"
+    wsha=$(awk '{print $1}' "$WORKDIR/hash.out")
+    sync
+    ok "written in $((SECONDS - t0))s"
+    # the ISO was checked before writing; this makes sure it did not change since
+    if [[ $ealgo == sha256 && $wsha != "$ehash" ]]; then
+        die "the data written differs from the published checksum (did the ISO file change during the write?). The stick is NOT usable."
+    fi
+    if ((NO_VERIFY)); then
+        info "read-back check skipped (--no-verify)"
+    else
+        step "Reading the stick back and comparing"
+        drop_caches "$target"
+        local rsha
+        rsha=$(sha_prefix "$target" "$ISO_SIZE")
+        [[ $rsha == "$wsha" ]] || die "VERIFY FAILED: what was read back from $target differs from the ISO.
+   The stick is faulty (or a fake-capacity stick). Do not use it."
+        ok "read-back matches the ISO (SHA-256 $rsha)"
+    fi
+    reread_partitions "$target"
+}
+
+write_files() { # iso target   (the ISO is mounted on $WORKDIR/iso)
+    local iso=$1 target=$2 src=$WORKDIR/iso
+    check_deps mkfs.vfat sfdisk tar
+    local big rel="" split=0 solid=0 wsize=0 total need tmp=""
+    big=$(find "$src" -type f -size +${FAT_MAX}c -printf '%P\n')
+    if [[ -n $WIN_WIM ]]; then
+        rel=${WIN_WIM#"$src"/}
+        wsize=$(stat -c %s -- "$WIN_WIM")
+        ((wsize > FAT_MAX)) && split=1
+    fi
+    if [[ -n $big ]]; then
+        local f
+        while read -r f; do
+            [[ $f == "$rel" ]] && continue
+            die "$f is bigger than 4 GB and is not the Windows install image, so it cannot be put on FAT32."
+        done <<<"$big"
+    fi
+    total=$(tree_bytes "$src")
+    need=$((total + total / 50 + 64 * MiB))
+    if ((split)); then
+        check_deps wimlib-imagex
+        if wimlib-imagex info "$WIN_WIM" --header 2>/dev/null | grep -qiE '^Version[[:space:]]*=[[:space:]]*0xe00$'; then
+            # .esd files are "solid" and cannot be split directly: they are
+            # converted to a normal WIM in a temporary folder first
+            solid=1
+            need=$((need + wsize / 2))
+            local base=${TEMP_BASE:-/var/tmp}
+            [[ -d $base ]] || die "the folder for temporary files ($base) does not exist"
+            local fb
+            fb=$(free_bytes "$base")
+            ((fb > wsize * 2)) || die "${WIN_WIM##*/} must be converted before it can be split, which needs about $(hsize $((wsize * 2))) free in $base (there is $(hsize "${fb:-0}")).
+   Free some space, or choose another folder with --tempdir DIR."
+            tmp=$(mktemp -d "$base/isoimager.XXXXXX")
+            TEMP_DIRS+=("$tmp")
+        fi
+        info "${WIN_WIM##*/} is $(hsize "$wsize"), too big for FAT32: it will be split into ${SPLIT_MB} MiB parts (install.swm)"
+    fi
+    efi_loader "$src" >/dev/null || warn "this ISO has no UEFI boot loader (EFI/BOOT/BOOT*.EFI), so the stick will not boot (Windows 7 and older ISOs need a legacy-BIOS tool)."
+
+    check_target "$target" "$iso" "$need"
+    ((T_SIZE <= 2048 * GiB)) || die "$target is bigger than 2 TB; an MBR partition cannot use it"
+    confirm_erase "$target"
+
+    # the image to split: an .esd is converted first (before the stick is touched)
+    local from=$WIN_WIM
+    if ((solid)); then
+        step "Converting ${WIN_WIM##*/} so it can be split (this takes a while; the stick is not touched yet)"
+        wimlib-imagex export "$WIN_WIM" all "$tmp/install.wim" --compress=LZX >&2 ||
+            die "could not convert ${WIN_WIM##*/} (nothing was written to the stick)"
+        from=$tmp/install.wim
+    fi
+    if ((split)); then
+        # a split can only happen between the files stored in the image
+        local maxblob
+        maxblob=$(wimlib-imagex info "$from" --blobs 2>/dev/null | awk '/^Compressed size/ {if ($4+0 > m) m=$4+0} END{printf "%.0f", m}')
+        ((maxblob < SPLIT_MB * MiB)) || die "${WIN_WIM##*/} holds a single file of $(hsize "$maxblob"), which cannot be split to fit FAT32. Nothing was written to the stick."
+    fi
+
+    step "Partitioning $target (MBR, one FAT32 partition)"
+    wipefs -a -f -q -- "$target" >/dev/null 2>&1 || true
+    printf 'label: dos\nstart=2048, type=c, bootable\n' | sfdisk -q --wipe always -- "$target" >"$WORKDIR/sfdisk.log" 2>&1 || {
+        sed 's/^/      /' "$WORKDIR/sfdisk.log" >&2
+        die "could not partition $target"
+    }
+    reread_partitions "$target"
+    local part vlabel
+    part=$(wait_part "$target" 1)
+    wipefs -a -f -q -- "$part" >/dev/null 2>&1 || true
+    vlabel=$(tr '[:lower:]' '[:upper:]' <<<"${ISO_LABEL:-WINDOWS}" | tr -c 'A-Z0-9_\n-' '_' | cut -c1-11)
+    [[ -n $vlabel ]] || vlabel=WINDOWS
+    mkfs.vfat -F 32 -n "$vlabel" -- "$part" >/dev/null || die "could not make the FAT32 filesystem on $part"
+    ok "$part: FAT32, label $vlabel"
+    mount_dir "$part" "$WORKDIR/stick" vfat rw,utf8,quiet || die "could not mount $part"
+
+    step "Copying the files ($(hsize $((total - split * wsize))))"
+    local st=none ps=() t0=$SECONDS
+    [[ -t 2 ]] && st=progress
+    if ((split)); then
+        tar -C "$src" -cf - --exclude="./$rel" . | dd bs=4M status=$st | tar -C "$WORKDIR/stick" -xf - --no-same-owner --no-same-permissions || ps=("${PIPESTATUS[@]}")
+    else
+        tar -C "$src" -cf - . | dd bs=4M status=$st | tar -C "$WORKDIR/stick" -xf - --no-same-owner --no-same-permissions || ps=("${PIPESTATUS[@]}")
+    fi
+    ((${#ps[@]} == 0)) || die "copying the files to $target failed (stick full, removed or faulty?)"
+    if ((split)); then
+        local sdir
+        sdir=$WORKDIR/stick/${rel%/*}
+        step "Splitting the install image into install.swm parts"
+        wimlib-imagex split "$from" "$sdir/install.swm" "$SPLIT_MB" >&2 || die "could not split ${WIN_WIM##*/} onto the stick"
+        [[ -n $tmp ]] && rm -f -- "$tmp/install.wim"
+    fi
+    step "Finishing writing to the stick (this can take a few minutes)"
+    sync
+    umount_dir "$WORKDIR/stick"
+    ok "copied in $((SECONDS - t0))s"
+
+    if ((NO_VERIFY)); then
+        info "read-back check skipped (--no-verify)"
+    else
+        step "Reading the stick back and comparing every file with the ISO"
+        drop_caches "$target"
+        drop_caches "$part"
+        mount_dir "$part" "$WORKDIR/stick" vfat ro,utf8 || die "could not mount $part again"
+        compare_files "$src" "$WORKDIR/stick" || die "VERIFY FAILED: the stick does not hold the same files as the ISO.
+   The stick is faulty (or a fake-capacity stick). Do not use it."
+        umount_dir "$WORKDIR/stick"
+        if command -v fsck.fat >/dev/null 2>&1; then
+            fsck.fat -n -- "$part" >"$WORKDIR/fsck.log" 2>&1 && ok "FAT32 filesystem check clean" ||
+                warn "fsck.fat reports problems on $part: $(tail -n 3 "$WORKDIR/fsck.log" | xargs)"
+        fi
+    fi
+    umount_iso
+    info "the stick boots on UEFI computers (all Windows 11 PCs and nearly all Windows 10 ones); legacy BIOS boot is not set up"
+}
+
+# ================================================================ verify ==
+cmd_verify() {
+    ((${#POS[@]} >= 1)) || die "usage: $PROG verify ISO [CHECKSUM | CHECKSUM-FILE | SIGNATURE | KEY | DEVICE]...   (see $PROG --help)"
+    check_deps "${CORE_DEPS[@]}"
+    detect_dd
+    make_workdir
+    local iso a kind sums="" hash="" sig="" dev=""
+    iso=$(readlink -f -- "${POS[0]}")
+    check_iso "$iso"
+    for a in "${SIGS[@]}"; do [[ -z $sig ]] || die "give only one signature file"; sig=$a; done
+    for a in "${POS[@]:1}"; do
+        if [[ -b $a ]]; then
+            [[ -z $dev ]] || die "give only one device"
+            dev=$a
+        elif [[ -f $a ]]; then
+            kind=$(classify_file "$a")
+            case $kind in
+                sums) [[ -z $sums ]] || die "give only one checksum file"; sums=$a ;;
+                sig) [[ -z $sig ]] || die "give only one signature file"; sig=$a ;;
+                key) KEYS+=("$a") ;;
+                *) die "$a is not a checksum file, a GPG signature or a GPG public key" ;;
+            esac
+        elif is_hex_hash "$a"; then
+            [[ -z $hash ]] || die "give only one checksum"
+            hash=$a
+        else
+            die "'$a' is not a file, a device or a checksum (a SHA256 is 64 hex digits)"
+        fi
+    done
+    [[ -z $sums || -z $hash ]] || die "give a checksum or a checksum file, not both"
+
+    step "ISO: $iso"
+    info "size $(hsize "$ISO_SIZE"), $ISO_FS, label '${ISO_LABEL:-}'"
+    local bad=0 checked=0 sums_text=""
+
+    # 1. signatures
+    local clear=0
+    [[ -n $sums ]] && is_clearsigned "$sums" && clear=1
+    if [[ -n $sig ]] || ((clear)); then
+        check_deps gpg
+        gpg_prepare
+    fi
+    if [[ -n $sig ]]; then
+        local target=${sums:-$iso}
+        step "Checking the signature $(basename -- "$sig") of $(basename -- "$target")"
+        if gpg_check "$sig" "$target"; then checked=$((checked + 1)); else bad=1; fi
+        if ((clear)); then sums_text=$WORKDIR/sums.txt; clearsigned_body "$sums" >"$sums_text"; fi
+    elif ((clear)); then
+        step "Checking the signature inside $(basename -- "$sums")"
+        local r=0
+        gpg_check "$sums" "" "$WORKDIR/sums.txt" || r=$?
+        if ((r == 0)); then
+            checked=$((checked + 1))
+            sums_text=$WORKDIR/sums.txt
+        elif ((r == 2)); then
+            warn "the signature of $(basename -- "$sums") could not be checked; only the checksum is checked"
+            sums_text=$WORKDIR/sums.txt
+            clearsigned_body "$sums" >"$sums_text"
+        else
+            bad=1
+        fi
+    fi
+
+    # 2. the published checksum
+    if [[ -n $sums || -n $hash ]]; then
+        if [[ -n $sums ]]; then
+            if [[ -z $sums_text ]]; then sums_text=$WORKDIR/sums.txt; cat -- "$sums" >"$sums_text"; fi
+            sums_lookup "$sums_text" "${iso##*/}" "$sums"
+        else
+            EXP_ALGO=$(algo_of_hash "$hash") EXP_HASH=${hash,,} EXP_NOTE=""
+        fi
+        step "Checking the ISO against the published $EXP_ALGO checksum"
+        [[ -n $EXP_NOTE ]] && info "note: $EXP_NOTE"
+        case $EXP_ALGO in md5 | sha1) warn "$EXP_ALGO is a weak checksum: it shows a damaged download, but not a deliberately changed one. Prefer SHA256 or a signature." ;; esac
+        local h
+        h=$(hash_file "$EXP_ALGO" "$iso")
+        if [[ $h == "$EXP_HASH" ]]; then
+            ok "the ISO matches ($EXP_ALGO $h)"
+            checked=$((checked + 1))
+        else
+            info "expected: $EXP_HASH"
+            info "ISO:      $h"
+            info "the ISO does NOT match: the download is damaged or not the file you think."
+            bad=1
+        fi
+    fi
+
+    # 3. the ISO's own list of checksums
+    if ((FILES_CHECK)); then
+        require_root "verify --files"
+        step "Checking the files in the ISO against its own checksum list"
+        mount_iso "$iso" "$WORKDIR/iso"
+        local list="" l prog
+        for l in sha256sum.txt SHA256SUMS md5sum.txt MD5SUMS; do
+            list=$(ci_path "$WORKDIR/iso" "$l") && break
+        done
+        if [[ -z $list ]]; then
+            info "this ISO has no checksum list (md5sum.txt / sha256sum.txt) - nothing to check"
+        else
+            case ${list,,} in *sha256*) prog=sha256sum ;; *) prog=md5sum ;; esac
+            # Entries for files that are not there are skipped. Boot images get their
+            # "boot info table" written into them when an ISO is made, so a difference in
+            # one of those is normal and is only reported.
+            (cd -- "$WORKDIR/iso" && grep -E '^[0-9a-fA-F]{32,64}[[:space:]]' "$list" | "$prog" -c --quiet --ignore-missing) >"$WORKDIR/files.log" 2>&1 || true
+            local failed real
+            failed=$(grep -E ': FAILED( open or read)?$' "$WORKDIR/files.log" | sed -E 's/: FAILED( open or read)?$//; s#^\./##' || true)
+            real=$(grep -vE '(^|/)(isolinux\.bin|eltorito\.img|boot\.cat|boot\.catalog|etfsboot\.com)$' <<<"$failed" | sed '/^$/d' || true)
+            if [[ -n $failed && -z $real ]]; then
+                info "$(paste -sd' ' <<<"$failed") differ$( (($(wc -l <<<"$failed") == 1)) && echo "s"), which is normal for boot images"
+            fi
+            if (($(grep -cE '^[0-9a-fA-F]{32,64}[[:space:]]' "$list") == 0)); then
+                info "${list##*/} lists no checksums - nothing to check"
+            elif [[ -z $real ]]; then
+                ok "every file listed in ${list##*/} matches ($(grep -cE '^[0-9a-fA-F]{32,64}[[:space:]]' "$list") entries)"
+                checked=$((checked + 1))
+            else
+                sed 's/^/      /' <<<"$real" | head -n 20 >&2
+                info "these files inside the ISO are damaged"
+                bad=1
+            fi
+        fi
+        umount_iso
+    fi
+
+    # 4. a stick it was written to
+    if [[ -n $dev ]]; then
+        require_root "verify ISO DEVICE"
+        dev=$(whole_disk "$dev")
+        step "Comparing the ISO with $dev"
+        if compare_stick "$iso" "$dev"; then checked=$((checked + 1)); else bad=1; fi
+    fi
+
+    if ((checked == 0 && bad == 0)); then
+        step "SHA-256 of the ISO"
+        local s
+        s=$(hash_file sha256 "$iso")
+        printf '%s  %s\n' "$s" "${iso##*/}"
+        info "Nothing to compare it with. Compare this with the checksum on the publisher's website,"
+        info "or give the checksum, the checksum file (SHA256SUMS) and/or its signature, e.g.:"
+        info "  $PROG verify ${iso##*/} SHA256SUMS SHA256SUMS.gpg"
+        return 0
+    fi
+    if ((bad)); then
+        printf '\n%sThe ISO did NOT pass the checks. Do not use it.%s\n' "$C_R" "$C_0" >&2
+        exit 3
+    fi
+    step "All checks passed"
+    summary_warnings
+}
+
+compare_stick() { # iso device -> 0 if the stick holds the ISO
+    local iso=$1 dev=$2 dsize isha dsha part="" fs=""
+    # a Windows stick made by "write" (FAT32 partition): compare file by file
+    part=$(part_dev "$dev" 1) || part=""
+    [[ -n $part ]] && fs=$(blkid -p -o value -s TYPE -- "$part" 2>/dev/null || true)
+    if [[ $fs == vfat ]] && mount_iso "$iso" "$WORKDIR/iso" try; then
+        if windows_tree "$WORKDIR/iso"; then
+            [[ -z $(list_mounts "$dev") ]] || die "$dev is mounted. Unmount it first."
+            [[ -n $AUTOMOUNT_DISK ]] || block_automount "$dev"
+            drop_caches "$part"
+            mount_dir "$part" "$WORKDIR/stick" vfat ro,utf8 || die "could not mount $part"
+            local r=0
+            compare_files "$WORKDIR/iso" "$WORKDIR/stick" || r=1
+            umount_dir "$WORKDIR/stick"
+            umount_iso
+            ((r == 0)) && return 0
+            info "$dev does NOT hold the same files as the ISO"
+            return 1
+        fi
+        umount_iso
+    fi
+    # otherwise byte for byte
+    dsize=$(blockdev --getsize64 "$dev")
+    if ((dsize < ISO_SIZE)); then
+        info "$dev ($(hsize "$dsize")) is smaller than the ISO, so it can't hold it"
+        return 1
+    fi
+    info "reading the first $(hsize "$ISO_SIZE") of $dev"
+    drop_caches "$dev"
+    dsha=$(sha_prefix "$dev" "$ISO_SIZE")
+    isha=$(hash_file sha256 "$iso")
+    if [[ $dsha == "$isha" ]]; then
+        ok "$dev holds exactly this ISO (byte for byte, SHA-256 $isha)"
+        return 0
+    fi
+    info "$dev does NOT hold this ISO"
+    return 1
+}
+
+# ================================================================ create ==
+cmd_create() {
+    ((${#POS[@]} == 2)) || die "usage: $PROG create FOLDER ISO [options]   (e.g. $PROG create ~/my-files ~/my-files.iso)"
+    check_deps "${CORE_DEPS[@]}"
+    make_workdir
+    local src out label win=0 big tool=xorriso
+    src=$(readlink -f -- "${POS[0]}")
+    [[ -d $src ]] || die "${POS[0]} is not a folder"
+    [[ -n $(find "$src" -mindepth 1 -print -quit 2>/dev/null) ]] || die "$src is empty"
+    out=$(readlink -m -- "${POS[1]}")
+    [[ ${out,,} == *.iso ]] || out=$out.iso
+    case $out in /dev/* | /proc/* | /sys/*) die "$out can't be used for an ISO file" ;; esac
+    [[ -d ${out%/*} ]] || die "the folder ${out%/*} does not exist"
+    [[ $out == "$src"/* ]] && die "the ISO can't be saved inside the folder it is made from"
+    if [[ -e $out ]]; then
+        ((OVERWRITE)) || die "$out already exists (add --overwrite to replace it)"
+        [[ -f $out ]] || die "$out exists and is not a file"
+    fi
+    local total fb ofs
+    total=$(tree_bytes "$src")
+    fb=$(free_bytes "${out%/*}")
+    ((fb > total + total / 20 + 16 * MiB)) || die "not enough free space for the ISO in ${out%/*}: it needs about $(hsize $((total + total / 20))), there is $(hsize "${fb:-0}")"
+    ofs=$(fs_of_path "${out%/*}")
+    case $ofs in vfat | msdos) ((total < FAT_MAX)) || die "${out%/*} is on FAT, which can't hold files over 4 GB. Save the ISO on another disk." ;; esac
+
+    windows_tree "$src" && win=1
+    big=$(find "$src" -type f -size +${FAT_MAX}c -print -quit)
+    if ((win)) && [[ -n $big ]]; then
+        # Windows Setup reads big files from the disc's UDF filesystem
+        tool=genisoimage
+        command -v genisoimage >/dev/null 2>&1 || command -v mkisofs >/dev/null 2>&1 || check_deps genisoimage
+        command -v genisoimage >/dev/null 2>&1 || tool=mkisofs
+    else
+        check_deps xorriso
+    fi
+
+    # The disc label. Linux boot menus often find their disc by its label, so
+    # an unpacked distribution ISO keeps working only with the original label.
+    label=$LABEL
+    if [[ -z $label ]]; then
+        label=$(grep -rhoaE '(CDLABEL|archisolabel|isolabel)=[^ ]+' --include='*.cfg' --include='*.conf' -- "$src" 2>/dev/null |
+            head -n1 | sed 's/^[^=]*=//; s/\\x20/ /g; s/["'\'']//g') || true
+        [[ -n $label ]] && info "label '$label' found in the boot menu"
+    fi
+    if [[ -z $label ]]; then
+        label=$(basename -- "$src" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9_\n' '_' | cut -c1-32)
+    fi
+    ((${#label} <= 32)) || die "the label can have at most 32 characters ('$label' has ${#label})"
+
+    step "Making $out from $src"
+    info "$(find "$src" -type f | wc -l) files, $(hsize "$total"), label '$label'"
+    local args=() boot_desc=""
+    if ((!NO_BOOT)); then
+        create_boot_args "$src" "$win" "$tool"
+        args=("${BOOT_ARGS[@]}")
+        boot_desc=$BOOT_DESC
+    fi
+
+    PARTIAL=$out.part
+    rm -f -- "$PARTIAL"
+    local rc=0 gsrc
+    gsrc=${src//\\/\\\\}       # "/=FOLDER" pathspec: \ and = must be escaped
+    gsrc=${gsrc//=/\\=}
+    if [[ $tool == xorriso ]]; then
+        xorriso -as mkisofs -o "$PARTIAL" -V "$label" -input-charset UTF-8 -r -J -joliet-long -iso-level 3 --md5 \
+            "${args[@]}" -graft-points "/=$gsrc" ${BOOT_GRAFT:+"$BOOT_GRAFT"} >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
+    else
+        "$tool" -o "$PARTIAL" -V "$label" -input-charset utf-8 -r -J -joliet-long -iso-level 3 -udf -allow-limited-size \
+            -D -N -relaxed-filenames "${args[@]}" -graft-points "/=$gsrc" >"$WORKDIR/mkiso.log" 2>&1 || rc=$?
+    fi
+    if ((rc != 0)); then
+        grep -viE 'UPDATE|^xorriso : NOTE|^\s*$' "$WORKDIR/mkiso.log" | tail -n 15 | sed 's/^/      /' >&2
+        die "$tool could not make the ISO"
+    fi
+    grep -iE 'WARNING|SORRY' "$WORKDIR/mkiso.log" | grep -viE 'Joliet|symbolic link|does not conform to ISO-9660' | head -n 5 | sed 's/^/      /' >&2 || true
+
+    step "Checking the new ISO"
+    if [[ $tool == xorriso ]]; then
+        if xorriso -abort_on FAILURE -indev "$PARTIAL" -check_md5_r SORRY / -- >"$WORKDIR/check.log" 2>&1 &&
+            ! grep -qiE 'MD5 MISMATCH|Mismatch detected' "$WORKDIR/check.log"; then
+            ok "every file in the ISO has the same MD5 as when it was read from the folder"
+        else
+            grep -iE 'mismatch|sorry|failure' "$WORKDIR/check.log" | head -n 10 | sed 's/^/      /' >&2
+            die "the new ISO did not pass its checksum check"
+        fi
+        local n_src n_iso
+        n_src=$(find "$src" -type f | wc -l)
+        n_iso=$(xorriso -indev "$PARTIAL" -find / -type f -- 2>/dev/null | grep -c "^'/" || true)
+        [[ -n $BOOT_GRAFT ]] && n_iso=$((n_iso - 1))
+        # a boot catalog left in the folder (from an unpacked ISO) is replaced by the new one
+        [[ -n $BOOT_CAT && -f $src/$BOOT_CAT ]] && n_src=$((n_src - 1))
+        ((n_iso == n_src)) || die "the ISO has $n_iso files, the folder $n_src"
+        ok "all $n_src files are in the ISO"
+    elif ((EUID == 0)) && grep -qw udf /proc/filesystems 2>/dev/null || { ((EUID == 0)) && modprobe udf 2>/dev/null; }; then
+        mount_iso "$PARTIAL" "$WORKDIR/iso"
+        local n_src
+        n_src=$(find "$src" -type f | wc -l)
+        tree_hashes "$src" "$WORKDIR/src.all" "$BOOT_CAT"
+        tree_hashes "$WORKDIR/iso" "$WORKDIR/iso.all" "$BOOT_CAT"
+        [[ -n $BOOT_CAT && -f $src/$BOOT_CAT ]] && n_src=$((n_src - 1))
+        cmp -s "$WORKDIR/src.all" "$WORKDIR/iso.all" || {
+            diff "$WORKDIR/src.all" "$WORKDIR/iso.all" | grep '^[<>]' | head -n 10 | sed 's/^/      /' >&2
+            die "the files in the new ISO differ from the folder"
+        }
+        umount_iso
+        ok "all $n_src files in the ISO's UDF filesystem are identical to the folder"
+    else
+        info "the files were not compared (run as root to compare the UDF filesystem)"
+    fi
+    mv -f -- "$PARTIAL" "$out"
+    PARTIAL=""
+    local sha
+    sha=$(hash_file sha256 "$out")
+    printf '%s  %s\n' "$sha" "${out##*/}" >"$out.sha256"
+    chown_to_user "$out" "$out.sha256"
+    step "Done - $out ($(hsize "$(stat -c %s -- "$out")"))"
+    if ((NO_BOOT)); then info "not bootable (--no-boot)"; else info "boots: ${boot_desc:-no (the folder has no boot files)}"; fi
+    info "SHA-256 $sha (also in ${out##*/}.sha256)"
+    summary_warnings
+}
+
+# xorriso/genisoimage options for booting. Sets BOOT_ARGS, BOOT_DESC, BOOT_GRAFT.
+BOOT_ARGS=() BOOT_DESC="" BOOT_GRAFT="" BOOT_CAT=""
+create_boot_args() { # src win tool
+    local src=$1 win=$2 tool=$3 f rel cat mbr="" efiimg="" bios=""
+    BOOT_ARGS=() BOOT_DESC="" BOOT_GRAFT="" BOOT_CAT=""
+    relof() { printf '%s\n' "${1#"$src"/}"; }
+    if ((win)); then
+        # the boot catalog is hidden, like on Microsoft's own discs
+        BOOT_CAT=boot.catalog
+        BOOT_ARGS+=(-c boot.catalog -hide boot.catalog -hide-joliet boot.catalog)
+        if f=$(ci_path "$src" boot/etfsboot.com); then
+            BOOT_ARGS+=(-b "$(relof "$f")" -no-emul-boot -boot-load-size 8)
+            bios="BIOS"
+        fi
+        if f=$(ci_path "$src" efi/microsoft/boot/efisys.bin); then
+            [[ -n $bios ]] && BOOT_ARGS+=(-eltorito-alt-boot)
+            BOOT_ARGS+=(-e "$(relof "$f")" -no-emul-boot)
+            BOOT_DESC="UEFI"
+        fi
+        [[ -n $bios ]] && BOOT_DESC="BIOS${BOOT_DESC:+ and $BOOT_DESC}"
+        if [[ -z $BOOT_DESC ]]; then
+            BOOT_ARGS=()
+        else
+            BOOT_DESC+=" from a DVD (Windows; to put it on a USB stick use '$PROG write')"
+        fi
+        return 0
+    fi
+    # BIOS: isolinux, or GRUB's El Torito image
+    f=$(find "$src" -maxdepth 3 -type f -iname isolinux.bin -print -quit 2>/dev/null)
+    if [[ -n $f ]]; then
+        rel=$(relof "$f")
+        cat=${rel%/*}/boot.cat
+        [[ $rel == */* ]] || cat=boot.cat
+        BOOT_CAT=$cat
+        BOOT_ARGS+=(-b "$rel" -c "$cat" -no-emul-boot -boot-load-size 4 -boot-info-table)
+        for mbr in /usr/lib/ISOLINUX/isohdpfx.bin /usr/lib/syslinux/isohdpfx.bin /usr/share/syslinux/isohdpfx.bin \
+            /usr/lib/syslinux/bios/isohdpfx.bin ""; do
+            [[ -z $mbr || -r $mbr ]] && break
+        done
+        bios=isolinux
+    elif f=$(ci_path "$src" boot/grub/i386-pc/eltorito.img); then
+        rel=$(relof "$f")
+        BOOT_CAT=boot.catalog
+        BOOT_ARGS+=(-b "$rel" -c boot.catalog -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info)
+        mbr=""
+        [[ -r /usr/lib/grub/i386-pc/boot_hybrid.img ]] && mbr=/usr/lib/grub/i386-pc/boot_hybrid.img
+        bios=grub
+    fi
+    # UEFI: an El Torito image in the folder, or one made from its EFI folder
+    for f in boot/grub/efi.img efi/boot/efiboot.img images/efiboot.img isolinux/efiboot.img boot/efi.img efi.img \
+        efiboot.img EFI/archiso/efiboot.img; do
+        efiimg=$(ci_path "$src" "$f") && break
+        efiimg=""
+    done
+    if [[ -z $efiimg ]] && efi_loader "$src" >/dev/null; then
+        if make_efi_img "$src" "$WORKDIR/efi.img"; then
+            local gname=efi.img
+            [[ -e $src/efi.img ]] && gname=isoimager-efi.img
+            BOOT_GRAFT="/$gname=$WORKDIR/efi.img"
+            efiimg=$src/$gname
+            info "made a UEFI boot image from the folder's EFI files (added to the ISO as /$gname)"
+        else
+            warn "the folder has UEFI boot files, but mtools/dosfstools are missing to make the UEFI boot image (sudo apt install mtools dosfstools); the ISO will not boot on UEFI"
+        fi
+    fi
+    [[ -n $bios || -n $efiimg ]] || return 0
+    [[ -n $bios ]] || { BOOT_CAT=boot.catalog; BOOT_ARGS+=(-c boot.catalog); }
+    if [[ -n $efiimg ]]; then
+        rel=$(relof "$efiimg")
+        [[ -n $bios ]] && BOOT_ARGS+=(-eltorito-alt-boot)
+        BOOT_ARGS+=(-e "$rel" -no-emul-boot)
+        if [[ $bios == isolinux && -n $mbr ]]; then
+            BOOT_ARGS+=(-isohybrid-gpt-basdat)
+        else
+            BOOT_ARGS+=(-efi-boot-part --efi-boot-image)
+        fi
+    fi
+    if [[ -n $mbr ]]; then
+        if [[ $bios == isolinux ]]; then
+            BOOT_ARGS=(-isohybrid-mbr "$mbr" "${BOOT_ARGS[@]}")
+        else
+            BOOT_ARGS+=(--grub2-mbr "$mbr")
+        fi
+    fi
+    [[ $bios == grub || ( -z $bios && -n $efiimg ) ]] && BOOT_ARGS+=(--protective-msdos-label)
+    BOOT_DESC="${bios:+BIOS ($bios)}"
+    [[ -n $efiimg ]] && BOOT_DESC+="${BOOT_DESC:+ and }UEFI"
+    if [[ -n $mbr || ( -n $efiimg ) ]]; then
+        BOOT_DESC+=", from a DVD or a USB stick"
+    else
+        BOOT_DESC+=", from a DVD (no hybrid boot code found for USB sticks: sudo apt install isolinux grub-pc-bin)"
+    fi
+    if [[ -n $bios && -z $mbr ]]; then
+        warn "BIOS boot from a USB stick needs $([[ $bios == isolinux ]] && echo "isolinux's isohdpfx.bin (sudo apt install isolinux)" || echo "GRUB's boot_hybrid.img (sudo apt install grub-pc-bin)"); the ISO boots from a DVD on BIOS computers"
+    fi
+}
+
+# A FAT image holding the folder's EFI directory, for UEFI El Torito boot
+make_efi_img() { # src out
+    local src=$1 out=$2 efi bytes kib
+    command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 || return 1
+    efi=$(ci_path "$src" efi) || return 1
+    bytes=$(tree_bytes "$efi")
+    kib=$(((bytes + bytes / 10) / 1024 + 2048))
+    kib=$(((kib + 1023) / 1024 * 1024))
+    rm -f -- "$out"
+    mkfs.vfat -C -n EFIBOOT -- "$out" "$kib" >/dev/null 2>&1 || return 1
+    mmd -i "$out" ::/EFI || return 1
+    (cd -- "$efi" && MTOOLS_NO_VFAT=0 mcopy -s -Q -i "$out" ./* ::/EFI/) >/dev/null 2>&1 || return 1
+}
+
+# ================================================================ backup ==
+cmd_backup() {
+    ((${#POS[@]} == 2)) || die "usage: $PROG backup DRIVE ISO [options]   (e.g. sudo $PROG backup /dev/sr0 ~/disc.iso)"
+    require_root backup
+    check_deps "${CORE_DEPS[@]}" tee mkfifo
+    ((RESCUE)) && check_deps ddrescue
+    detect_dd
+    make_workdir
+    local drive out t dsize vss lbs len fs
+    drive=$(readlink -f -- "${POS[0]}")
+    [[ -b $drive ]] || die "${POS[0]} is not a drive (CD/DVD drives are /dev/sr0, /dev/sr1, ...)"
+    t=$(lsblk -dno TYPE -- "$drive" 2>/dev/null | head -n1)
+    case $t in
+        rom | loop) ;;
+        *) ((FORCE)) || die "$drive is a '$t' device, not a CD/DVD drive. To copy a USB stick or disk, use sdimager. (--force copies it anyway)" ;;
+    esac
+    out=$(readlink -m -- "${POS[1]}")
+    [[ ${out,,} == *.iso ]] || out=$out.iso
+    case $out in /dev/* | /proc/* | /sys/*) die "$out can't be used for an ISO file" ;; esac
+    [[ -d ${out%/*} ]] || die "the folder ${out%/*} does not exist"
+    local map=$out.map resume=0
+    if ((RESCUE)) && [[ -f $map && -f $out ]]; then
+        resume=1
+    elif [[ -e $out ]]; then
+        ((OVERWRITE)) || die "$out already exists (add --overwrite to replace it)"
+        [[ -f $out ]] || die "$out exists and is not a file"
+    fi
+
+    step "Drive: $drive"
+    lsblk -o NAME,SIZE,TYPE,TRAN,MODEL,LABEL,FSTYPE,MOUNTPOINT -- "$drive" >&2 || true
+    dsize=$(blockdev --getsize64 "$drive" 2>/dev/null || echo 0)
+    ((dsize > 0)) || die "there is no disc in $drive (or the drive can't read it). Insert it, wait a few seconds and try again."
+    fs=$(blkid -p -o value -s TYPE -- "$drive" 2>/dev/null || true)
+    # the volume size recorded on the disc (ISO 9660 primary volume descriptor)
+    vss=0 lbs=0
+    if [[ $(dd if="$drive" bs=2048 skip=16 count=1 status=none 2>/dev/null | head -c 6 | tail -c 5) == CD001 ]]; then
+        vss=$(dd if="$drive" bs=2048 skip=16 count=1 status=none | od -An -tu4 -j80 -N4 | tr -d ' ')
+        lbs=$(dd if="$drive" bs=2048 skip=16 count=1 status=none | od -An -tu2 -j128 -N2 | tr -d ' ')
+        [[ -n $fs ]] || fs=iso9660
+    fi
+    [[ $fs == iso9660 || $fs == udf ]] || die "the disc in $drive has no data filesystem (found: '${fs:-nothing}').
+   An audio CD? Use a CD ripper (such as Sound Juicer or abcde) for music."
+    len=$dsize
+    if ((vss > 0 && lbs > 0)); then
+        len=$((vss * lbs))
+        if ((len > dsize)); then
+            warn "the disc says it holds $(hsize "$len"), but the drive reports $(hsize "$dsize"); copying what the drive reports"
+            len=$dsize
+        fi
+    fi
+    ((len % 2048 == 0)) || len=$((len / 2048 * 2048))
+    local label
+    label=$(blkid -p -o value -s LABEL -- "$drive" 2>/dev/null || true)
+    info "disc: $fs, label '${label:-}', $(hsize "$len") to copy"
+    [[ -n $(findmnt -rn -S "$drive" 2>/dev/null) ]] && info "(the disc is mounted; that is fine, it is only read)"
+
+    local fb ofs
+    fb=$(free_bytes "${out%/*}")
+    ((resume)) || ((fb > len + 16 * MiB)) || die "not enough free space in ${out%/*}: the ISO needs $(hsize "$len"), there is $(hsize "${fb:-0}")"
+    ofs=$(fs_of_path "${out%/*}")
+    case $ofs in vfat | msdos) ((len <= FAT_MAX)) || die "${out%/*} is on FAT, which can't hold files over 4 GB. Save the ISO on another disk." ;; esac
+    local odisk
+    odisk=$(disk_of_path "${out%/*}")
+    [[ -n $odisk ]] && grep -qxF -- "$drive" <<<"$odisk" && die "the ISO can't be saved on the disc itself"
+
+    local isha="" t0=$SECONDS st=none
+    [[ -t 2 ]] && st=progress
+    if ((RESCUE)); then
+        step "Copying the disc with ddrescue$( ((resume)) && echo " (carrying on from $map)")"
+        KEEP_PARTIAL=1
+        PARTIAL=$out
+        ((resume)) || rm -f -- "$out" "$map"
+        ddrescue -b 2048 -s "$len" -r 3 -- "$drive" "$out" "$map" >&2 || die "ddrescue failed (the reason is above). Run the same command again to carry on."
+        truncate -s "$len" -- "$out"
+        local badb=0 mpos msize mst
+        # map lines "position size status"; "+" is a block that was read
+        while read -r mpos msize mst _; do
+            [[ $mpos == 0x* && $msize == 0x* && -n $mst ]] || continue
+            [[ $mst == + ]] || badb=$((badb + msize))
+        done < <(grep -v '^#' "$map")
+        if ((badb > 0)); then
+            warn "$(hsize "$badb") of the disc could not be read: those parts of $out are zeros. Clean the disc and run the same command again to retry them."
+            PARTIAL=""
+            KEEP_PARTIAL=0
+            chown_to_user "$out" "$map"
+            summary_warnings
+            exit 3
+        fi
+        rm -f -- "$map"
+        PARTIAL=""
+        KEEP_PARTIAL=0
+        isha=$(hash_file sha256 "$out")
+    else
+        step "Copying $(hsize "$len") from $drive"
+        PARTIAL=$out
+        rm -f -- "$out"
+        local fifo=$WORKDIR/hash.fifo hpid ps=()
+        mkfifo "$fifo"
+        sha256sum <"$fifo" >"$WORKDIR/hash.out" &
+        hpid=$!
+        if ((DD_B)); then
+            dd if="$drive" bs=1M count="${len}B" status=$st | tee "$fifo" | dd of="$out" bs=4M iflag=fullblock status=none || ps=("${PIPESTATUS[@]}")
+        else
+            dd if="$drive" bs=1M iflag=count_bytes count="$len" status=$st | tee "$fifo" | dd of="$out" bs=4M iflag=fullblock status=none || ps=("${PIPESTATUS[@]}")
+        fi
+        if ((${#ps[@]})); then
+            wait "$hpid" || true
+            ((ps[0] == 0)) || die "the disc could not be read to the end (scratched or dirty?). Try again with --rescue: it retries bad spots and keeps what it can read."
+            die "writing $out failed (disk full?)"
+        fi
+        wait "$hpid"
+        isha=$(awk '{print $1}' "$WORKDIR/hash.out")
+        local got
+        got=$(stat -c %s -- "$out")
+        ((got == len)) || die "only $(hsize "$got") of $(hsize "$len") could be read. Try again with --rescue."
+        ok "copied in $((SECONDS - t0))s"
+    fi
+
+    if ((NO_VERIFY)); then
+        info "second read skipped (--no-verify)"
+    else
+        step "Reading the disc a second time and comparing"
+        drop_caches "$drive"
+        local rsha
+        rsha=$(sha_prefix "$drive" "$len")
+        [[ $rsha == "$isha" ]] || die "the disc gave different data the second time it was read. The drive or disc is unreliable; try again (or with --rescue)."
+        ok "second read matches (SHA-256 $isha)"
+    fi
+    PARTIAL=""
+    printf '%s  %s\n' "$isha" "${out##*/}" >"$out.sha256"
+    chown_to_user "$out" "$out.sha256"
+    local ofs2
+    ofs2=$(blkid -p -o value -s TYPE -- "$out" 2>/dev/null || true)
+    [[ $ofs2 == iso9660 || $ofs2 == udf ]] || warn "the copy does not look like an ISO image (found '${ofs2:-nothing}')"
+    step "Done - $out ($(hsize "$len"))"
+    info "SHA-256 $isha (also in ${out##*/}.sha256)"
+    summary_warnings
+}
+
+summary_warnings() {
+    if ((${#WARNINGS[@]})); then
+        printf '\n%s%s warning(s) during this run - please read them above.%s\n' "$C_Y" "${#WARNINGS[@]}" "$C_0" >&2
+    fi
+}
+
+# ================================================================== info ==
+cmd_info() {
+    ((${#POS[@]} == 1)) || die "usage: $PROG info ISO|DEVICE"
+    check_deps "${CORE_DEPS[@]}"
+    make_workdir
+    local x=${POS[0]}
+    if [[ -b $x ]]; then
+        local dev t
+        dev=$(readlink -f -- "$x")
+        t=$(lsblk -dno TYPE -- "$dev" 2>/dev/null | head -n1)
+        step "$dev"
+        lsblk -o NAME,SIZE,TYPE,TRAN,RM,MODEL,LABEL,FSTYPE,MOUNTPOINT -- "$dev" >&2 || true
+        is_system_disk "$dev" && info "(this is a system disk of this computer)"
+        if [[ $t == rom ]]; then
+            local s fs
+            s=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+            if ((s > 0)); then
+                fs=$(blkid -p -o value -s TYPE -- "$dev" 2>/dev/null || true)
+                info "disc: ${fs:-no data filesystem (audio CD?)}, $(hsize "$s"), label '$(blkid -p -o value -s LABEL -- "$dev" 2>/dev/null || true)'"
+            else
+                info "no disc in the drive"
+            fi
+        fi
+        return 0
+    fi
+    local iso
+    iso=$(readlink -f -- "$x")
+    check_iso "$iso"
+    step "$iso"
+    info "size:       $(hsize "$ISO_SIZE") ($ISO_SIZE bytes)"
+    info "filesystem: $ISO_FS, label '${ISO_LABEL:-}'"
+    local d
+    d=$(blkid -p -o value -s UUID -- "$iso" 2>/dev/null || true)
+    [[ $d =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})-([0-9]{2})-([0-9]{2}) ]] &&
+        info "made:       ${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]} ${BASH_REMATCH[4]}:${BASH_REMATCH[5]}"
+    local et
+    et=$(eltorito "$iso")
+    if command -v xorriso >/dev/null 2>&1; then
+        info "boots from a CD/DVD: ${et:-no}"
+    else
+        info "boots from a CD/DVD: (install xorriso to see)"
+    fi
+    if iso_is_hybrid "$iso"; then
+        info "USB boot:   yes (it has a partition table: a byte-for-byte copy boots)"
+    else
+        info "USB boot:   not as a byte-for-byte copy (no partition table)"
+    fi
+    if ((EUID == 0)); then
+        mount_iso "$iso" "$WORKDIR/iso"
+        local k
+        if windows_tree "$WORKDIR/iso"; then
+            info "kind:       Windows$( [[ -n $WIN_WIM ]] && echo ", ${WIN_WIM##*/} $(hsize "$(stat -c %s -- "$WIN_WIM")")")"
+            if [[ -n $WIN_WIM ]] && command -v wimlib-imagex >/dev/null 2>&1; then
+                wim_summary "$WIN_WIM" | awk -F': ' '/^Name/ {print "              edition: " $2}' >&2
+            fi
+            efi_loader "$WORKDIR/iso" >/dev/null && info "            (has a UEFI boot loader)" || info "            (no UEFI boot loader: Windows 7 or older?)"
+            info "write:      '$PROG write' makes a FAT32 stick$( [[ -n $WIN_WIM && $(stat -c %s -- "$WIN_WIM") -gt $FAT_MAX ]] && echo " and splits ${WIN_WIM##*/} (over 4 GB)")"
+        elif k=$(linux_tree "$WORKDIR/iso"); then
+            info "kind:       Linux (has $k)"
+            info "write:      '$PROG write' copies it byte for byte"
+        else
+            info "kind:       data or other (no Windows or Linux boot files found)"
+            info "write:      '$PROG write' copies it byte for byte"
+        fi
+        info "contents:   $(find "$WORKDIR/iso" -type f | wc -l) files, $(hsize "$(tree_bytes "$WORKDIR/iso")")"
+        umount_iso
+    else
+        info "(run with sudo to look inside: Windows or Linux, and how '$PROG write' writes it)"
+    fi
+}
+
+cmd_list() {
+    check_deps lsblk findmnt
+    local sys
+    sys=$(system_disks 2>/dev/null || true)
+    lsblk -dpo NAME,SIZE,TYPE,TRAN,RM,MODEL,LABEL -e 1,7,11 >&2 2>/dev/null || lsblk -dpo NAME,SIZE,TYPE,TRAN,RM,MODEL >&2
+    local d
+    while read -r d; do
+        [[ -n $d ]] && printf 'CD/DVD drive: %s  %s\n' "$d" "$(lsblk -dno MODEL -- "$d" 2>/dev/null | xargs)" >&2
+    done < <(lsblk -dnrpo NAME,TYPE 2>/dev/null | awk '$2=="rom"{print $1}')
+    [[ -n $sys ]] && printf '\nSystem disk(s) of this computer (never written to): %s\n' "$(echo $sys)" >&2
+    return 0
+}
+
+# ================================================================== menu ==
+# "isoimager" without a command opens this menu. It only collects settings:
+# every job is started as its own "isoimager write/verify/..." run, with the
+# same checks, questions and clean-up as when the command is typed.
+SELF=$(readlink -f -- "$0")
+MENU_HOME=/root
+ANSWER=""
+STICK=""
+ISO=""
+DRIVE=""
+FOLDER=""
+LAST_DIR=""
+
+menu_traps() {
+    trap - ERR EXIT TERM HUP
+    trap 'printf "\n"; exit 130' INT
+}
+
+ask() { # prompt -> ANSWER; Ctrl-D leaves the menu
+    ANSWER=""
+    read -r -p "$1" ANSWER || { printf '\n' >&2; exit 0; }
+}
+
+ask_path() { # prompt [text to start with] -> ANSWER (Tab completes file names)
+    ANSWER=""
+    read -r -e -i "${2:-}" -p "$1" ANSWER || { printf '\n' >&2; exit 0; }
+}
+
+ask_yes() { # question -> 0 if yes
+    ask "$1 [y/N] "
+    [[ $ANSWER == [yY] || $ANSWER == [yY][eE][sS] ]]
+}
+
+flip() { [[ $1 == yes ]] && echo no || echo yes; }
+
+option() { printf '   %s%2s%s  %-34s %s\n' "$C_B" "$1" "$C_0" "$2" "${3:-}" >&2; }
+
+tidy_path() { # typed, pasted or dropped path -> full path on stdout
+    local p=$1
+    case $p in
+        \'*\') p=${p#\'}; p=${p%\'} ;;
+        \"*\") p=${p#\"}; p=${p%\"} ;;
+    esac
+    case $p in
+        "~") p=$MENU_HOME ;;
+        "~/"*) p=$MENU_HOME/${p#"~/"} ;;
+    esac
+    [[ $p == *\\* && ! -e $p ]] && p=$(sed 's/\\\(.\)/\1/g' <<<"$p")
+    readlink -m -- "$p"
+}
+
+run_job() { # isoimager arguments
+    local rc
+    printf '\n   The same job as a typed command:\n   sudo %s' "$PROG" >&2
+    printf ' %q' "$@" >&2
+    printf '\n' >&2
+    trap ':' INT            # Ctrl-C stops the job, not the menu
+    "$BASH" "$SELF" "$@"
+    rc=$?
+    menu_traps
+    case $rc in
+        0) printf '\n%sFinished without errors.%s\n' "$C_G" "$C_0" >&2 ;;
+        130) printf '\n%sStopped with Ctrl-C.%s\n' "$C_Y" "$C_0" >&2 ;;
+        *) printf '\n%sThe job did NOT finish. The reason is in the messages above.%s\n' "$C_R" "$C_0" >&2 ;;
+    esac
+    ask "Press Enter to go back to the menu. "
+    return "$rc"
+}
+
+disk_field() { lsblk -dnro "$2" -- "$1" 2>/dev/null | head -n1; }
+
+disk_line() { # disk -> one line describing it
+    local labels
+    labels=$(lsblk -nlo LABEL -- "$1" 2>/dev/null | sed 's/[[:space:]]*$//; /^$/d' | paste -sd, | sed 's/,/, /g')
+    printf '%s  %s  %s%s%s' "$1" "$(hsize "$(lsblk -dnbo SIZE -- "$1" 2>/dev/null | tr -d ' ')")" \
+        "$(lsblk -dno TRAN,MODEL -- "$1" 2>/dev/null | xargs -d '\n' | sed 's/  */ /g; s/^ //; s/ $//')" \
+        "${labels:+  [$labels]}" "$([[ -n $(list_mounts "$1") ]] && echo '  (mounted)')"
+}
+
+pick_stick() { # question write|read -> STICK; returns 1 for "back"
+    local mode=$2 sys d type i devs others
+    while :; do
+        devs=() others=()
+        sys=$(system_disks)
+        while read -r d type; do
+            [[ $type == disk ]] || continue
+            case $d in /dev/zram* | /dev/ram* | /dev/nbd* | /dev/mmcblk*boot[0-9] | /dev/mmcblk*rpmb) continue ;; esac
+            [[ $(lsblk -dnbo SIZE -- "$d" 2>/dev/null | tr -d ' ') =~ ^[1-9] ]] || continue   # empty card reader
+            if grep -qxF -- "$d" <<<"$sys"; then
+                others+=("$d (this computer's own disk)")
+            elif [[ $d == /dev/mmcblk* || $(disk_field "$d" TRAN) == usb || $(disk_field "$d" RM) == 1 ]]; then
+                devs+=("$d")
+            else
+                others+=("$d (internal drive)")
+            fi
+        done < <(lsblk -dnrpo NAME,TYPE -e 1,2,7,11 2>/dev/null)   # no RAM, floppy, loop, CD drives
+
+        step "$1"
+        for i in "${!devs[@]}"; do option "$((i + 1))" "$(disk_line "${devs[i]}")"; done
+        ((${#devs[@]})) || info "No USB stick found. Plug it in, then press r."
+        ((${#others[@]})) && info "Not offered: $(printf '%s, ' "${others[@]}" | sed 's/, $//')"
+        option r "look again"
+        option b "back"
+        ask "Number, letter, or a device name such as /dev/sdb: "
+        case $ANSWER in
+            "" | r | R) continue ;;
+            b | B) return 1 ;;
+        esac
+        if [[ $ANSWER =~ ^[0-9]{1,3}$ ]]; then
+            i=$((10#$ANSWER - 1))
+            if ((i < 0 || i >= ${#devs[@]})); then info "There is no number $ANSWER in the list."; continue; fi
+            d=${devs[i]}
+        else
+            d=$ANSWER
+            [[ $d == /* ]] || d=/dev/$d
+            d=$(readlink -m -- "$d")
+        fi
+        if [[ ! -b $d ]]; then info "$d is not a disk (was it unplugged?)."; continue; fi
+        case $(disk_field "$d" TYPE) in
+            disk | loop) ;;
+            part) info "$d is one partition. Choose the whole stick: /dev/$(disk_field "$d" PKNAME)"; continue ;;
+            rom) info "$d is a CD/DVD drive, not a USB stick."; continue ;;
+            *) info "$d is not a whole disk."; continue ;;
+        esac
+        if [[ $mode == write ]] && grep -qxF -- "$d" <<<"$sys"; then
+            info "$d is the disk this computer is running from. It can't be overwritten."
+            continue
+        fi
+        STICK=$d
+        return 0
+    done
+}
+
+pick_drive() { # question -> DRIVE; returns 1 for "back"
+    local d i drives
+    while :; do
+        drives=()
+        while read -r d; do [[ -n $d ]] && drives+=("$d"); done < <(lsblk -dnrpo NAME,TYPE 2>/dev/null | awk '$2=="rom"{print $1}')
+        step "$1"
+        for i in "${!drives[@]}"; do
+            local s l
+            s=$(blockdev --getsize64 "${drives[i]}" 2>/dev/null || echo 0)
+            l=$(blkid -p -o value -s LABEL -- "${drives[i]}" 2>/dev/null || true)
+            option "$((i + 1))" "${drives[i]}  $(disk_field "${drives[i]}" MODEL)" \
+                "$( ((s > 0)) && echo "disc: $(hsize "$s")${l:+ '$l'}" || echo "(no disc)")"
+        done
+        ((${#drives[@]})) || info "No CD/DVD drive found. Plug it in, then press r."
+        option r "look again"
+        option b "back"
+        ask "Number, letter, or a device name such as /dev/sr0: "
+        case $ANSWER in
+            "" | r | R) continue ;;
+            b | B) return 1 ;;
+        esac
+        if [[ $ANSWER =~ ^[0-9]{1,3}$ ]]; then
+            i=$((10#$ANSWER - 1))
+            if ((i < 0 || i >= ${#drives[@]})); then info "There is no number $ANSWER in the list."; continue; fi
+            d=${drives[i]}
+        else
+            d=$ANSWER
+            [[ $d == /* ]] || d=/dev/$d
+            d=$(readlink -m -- "$d")
+        fi
+        if [[ ! -b $d ]]; then info "$d is not a drive."; continue; fi
+        DRIVE=$d
+        return 0
+    done
+}
+
+pick_iso() { # question -> ISO; returns 1 for "back"
+    local found list i e size day p
+    while :; do
+        # newest first; the home folder and the folders directly in it, here, and the last one used
+        found=() list=()
+        mapfile -d '' -t list < <({
+            find "$MENU_HOME" -maxdepth 2 -name '.?*' -prune -o -type f -iname '*.iso' -printf '%T@\t%TY-%Tm-%Td\t%s\t%p\0'
+            find "$PWD" ${LAST_DIR:+"$LAST_DIR"} -maxdepth 1 -type f -iname '*.iso' -printf '%T@\t%TY-%Tm-%Td\t%s\t%p\0'
+        } 2>/dev/null | sort -zu | sort -zrn)
+        step "$1"
+        for e in "${list[@]}"; do
+            ((${#found[@]} < 15)) || break
+            IFS=$'\t' read -r -d '' _ day size p <<<"$e" || true
+            p=${p%$'\n'}
+            found+=("$p")
+            option "${#found[@]}" "$p" " $(hsize "$size"), $day"
+        done
+        ((${#found[@]})) || info "No ISO files found in $MENU_HOME or its folders."
+        option b "back"
+        ask_path "Number, or type the ISO's path (Tab completes it): "
+        case $ANSWER in
+            "") continue ;;
+            b | B) return 1 ;;
+        esac
+        if [[ $ANSWER =~ ^[0-9]{1,3}$ ]]; then
+            i=$((10#$ANSWER - 1))
+            if ((i < 0 || i >= ${#found[@]})); then info "There is no number $ANSWER in the list."; continue; fi
+            p=${found[i]}
+        else
+            p=$(tidy_path "$ANSWER")
+        fi
+        if [[ ! -f $p ]]; then info "$p is not a file."; continue; fi
+        ISO=$p
+        LAST_DIR=${p%/*}
+        return 0
+    done
+}
+
+pick_folder() { # question [current] -> FOLDER; returns 1 for "back"
+    local p
+    while :; do
+        step "$1"
+        info "Type the folder's path, such as ~/my-files (Tab completes it). Empty = back."
+        ask_path "Folder: " "${2:-}"
+        [[ -n $ANSWER ]] || return 1
+        p=$(tidy_path "$ANSWER")
+        if [[ ! -d $p ]]; then info "$p is not a folder."; continue; fi
+        FOLDER=$p
+        return 0
+    done
+}
+
+pick_output() { # question default-name [current path] -> ISO; returns 1 for "back"
+    local dir=${LAST_DIR:-$MENU_HOME} name=$2 p n=1 start=${3:-}
+    while [[ -e $dir/$name.iso ]]; do
+        n=$((n + 1))
+        name=$2-$n
+    done
+    [[ -n $start ]] || start=$dir/$name.iso
+    while :; do
+        step "$1"
+        info "Edit the path or press Enter to accept it. Empty = back."
+        ask_path "ISO file: " "$start"
+        [[ -n $ANSWER ]] || return 1
+        p=$(tidy_path "$ANSWER")
+        [[ -d $p ]] && p=${p%/}/$name.iso
+        case $p in /dev/* | /proc/* | /sys/*) info "$p can't be used for an ISO file."; continue ;; esac
+        [[ ${p,,} == *.iso ]] || p=$p.iso
+        start=$p
+        dir=${p%/*}
+        dir=${dir:-/}
+        if [[ ! -d $dir ]]; then
+            if [[ -e $dir || ! -d $(dirname -- "$dir") ]]; then info "The folder $dir does not exist."; continue; fi
+            ask_yes "The folder $dir does not exist. Create it?" || continue
+            mkdir -- "$dir" || continue
+            chown_to_user "$dir"
+        fi
+        ISO=$p
+        LAST_DIR=$dir
+        return 0
+    done
+}
+
+menu_write() {
+    local iso stick verify=yes check="" args
+    pick_iso "Which ISO do you want to put on a USB stick?" || return 0
+    iso=$ISO
+    pick_stick "Which USB stick should it be written to? Everything on it is erased." write || return 0
+    stick=$STICK
+    while :; do
+        step "Write an ISO to a USB stick"
+        option 1 "ISO" "$iso"
+        option 2 "USB stick (will be ERASED)" "$(disk_line "$stick")"
+        option 3 "Read the stick back and compare" "$verify"
+        option 4 "Published checksum to check" "${check:-none}"
+        info "(Windows ISOs are detected and written as a FAT32 stick; others byte for byte)"
+        option s "START (asks once more before erasing)"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_iso "Which ISO do you want to put on a USB stick?" && iso=$ISO ;;
+            2) pick_stick "Which USB stick should it be written to? Everything on it is erased." write && stick=$STICK ;;
+            3) verify=$(flip "$verify") ;;
+            4)
+                info "Paste the SHA256 from the download page, or give a checksum file such as SHA256SUMS."
+                ask_path "Checksum or checksum file (empty = none): " "$check"
+                check=$ANSWER
+                if [[ -n $check ]] && ! is_hex_hash "$check"; then
+                    check=$(tidy_path "$check")
+                    [[ -f $check ]] || { info "That is neither a checksum nor a file."; check=""; }
+                fi
+                ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(write)
+                [[ $verify == yes ]] || args+=(--no-verify)
+                [[ -n $check ]] && args+=(--check "$check")
+                run_job "${args[@]}" -- "$iso" "$stick" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+menu_verify() {
+    local iso sums="" sig="" key="" args p nokey="none (your own and the distribution's keys)"
+    pick_iso "Which ISO do you want to check?" || return 0
+    iso=$ISO
+    while :; do
+        step "Check an ISO"
+        option 1 "ISO" "$iso"
+        option 2 "Checksum or checksum file" "${sums:-none}"
+        option 3 "Signature file (.gpg, .sig, .asc)" "${sig:-none}"
+        option 4 "Publisher's public key file" "${key:-$nokey}"
+        info "(with nothing in 2 and 3, the ISO's SHA256 is shown, to compare by eye)"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_iso "Which ISO do you want to check?" && iso=$ISO ;;
+            2)
+                info "Paste the SHA256 from the download page, or give a checksum file such as SHA256SUMS."
+                ask_path "Checksum or checksum file (empty = none): " "$sums"
+                sums=$ANSWER
+                if [[ -n $sums ]] && ! is_hex_hash "$sums"; then
+                    sums=$(tidy_path "$sums")
+                    [[ -f $sums ]] || { info "That is neither a checksum nor a file."; sums=""; }
+                fi
+                ;;
+            3) pick_file "Signature file (empty = none): " "$sig" && sig=$ANSWER ;;
+            4) pick_file "Public key file (empty = none): " "$key" && key=$ANSWER ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(verify)
+                [[ -n $sig ]] && args+=(--sig "$sig")
+                [[ -n $key ]] && args+=(--key "$key")
+                run_job "${args[@]}" -- "$iso" ${sums:+"$sums"} && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+pick_file() { # prompt current -> ANSWER = full path or ""; returns 1 if not a file
+    local p
+    ask_path "$1" "$2"
+    [[ -n $ANSWER ]] || return 0
+    p=$(tidy_path "$ANSWER")
+    if [[ ! -f $p ]]; then info "$p is not a file."; return 1; fi
+    ANSWER=$p
+}
+
+menu_compare() {
+    local iso stick
+    pick_iso "Which ISO was written to the stick?" || return 0
+    iso=$ISO
+    pick_stick "Which USB stick do you want to compare with it? (it is only read)" read || return 0
+    stick=$STICK
+    run_job verify -- "$iso" "$stick"
+}
+
+menu_create() {
+    local src out label="" boot=yes args
+    pick_folder "Which folder should go into the ISO?" || return 0
+    src=$FOLDER
+    pick_output "Where should the ISO be saved?" "$(basename -- "$src")" || return 0
+    out=$ISO
+    while :; do
+        step "Make an ISO from a folder"
+        option 1 "Folder" "$src"
+        option 2 "Save as" "$out"
+        option 3 "Disc label" "${label:-automatic}"
+        option 4 "Make it bootable (if it has boot files)" "$boot"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_folder "Which folder should go into the ISO?" "$src" && src=$FOLDER ;;
+            2) pick_output "Where should the ISO be saved?" "$(basename -- "$src")" "$out" && out=$ISO ;;
+            3)
+                ask "Disc label, up to 32 characters (empty = automatic): "
+                if ((${#ANSWER} > 32)); then info "That is ${#ANSWER} characters."; else label=$ANSWER; fi
+                ;;
+            4) boot=$(flip "$boot") ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(create)
+                if [[ -e $out ]]; then ask_yes "$out already exists. Replace it?" || continue; args+=(--overwrite); fi
+                [[ -n $label ]] && args+=(--label "$label")
+                [[ $boot == yes ]] || args+=(--no-boot)
+                run_job "${args[@]}" -- "$src" "$out" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+menu_backup() {
+    local drive out verify=yes rescue=no args
+    pick_drive "Which drive has the CD or DVD?" || return 0
+    drive=$DRIVE
+    pick_output "Where should the ISO be saved?" "disc-$(date +%Y-%m-%d)" || return 0
+    out=$ISO
+    while :; do
+        step "Copy a CD or DVD to an ISO"
+        option 1 "Drive" "$drive"
+        option 2 "Save as" "$out"
+        option 3 "Read the disc twice and compare" "$verify"
+        option 4 "Rescue mode for scratched discs" "$rescue"
+        option s "START"
+        option b "back"
+        ask "Number to change, s to start, b to go back: "
+        case $ANSWER in
+            1) pick_drive "Which drive has the CD or DVD?" && drive=$DRIVE ;;
+            2) pick_output "Where should the ISO be saved?" "disc-$(date +%Y-%m-%d)" "$out" && out=$ISO ;;
+            3) verify=$(flip "$verify") ;;
+            4)
+                if [[ $rescue == no ]] && ! command -v ddrescue >/dev/null 2>&1; then
+                    info "Rescue mode needs ddrescue: sudo apt install gddrescue"
+                else
+                    rescue=$(flip "$rescue")
+                fi
+                ;;
+            b | B) return 0 ;;
+            s | S)
+                args=(backup)
+                if [[ -e $out && ! ( $rescue == yes && -e $out.map ) ]]; then
+                    ask_yes "$out already exists. Replace it?" || continue
+                    args+=(--overwrite)
+                fi
+                [[ $verify == yes ]] || args+=(--no-verify)
+                [[ $rescue == yes ]] && args+=(--rescue)
+                run_job "${args[@]}" -- "$drive" "$out" && return 0
+                ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+cmd_menu() {
+    [[ -t 0 && -t 2 ]] || die "the menu needs a terminal. See $PROG --help for the commands."
+    # back to the user's own language settings, for sudo and the lines below
+    if [[ -n $USER_LC_ALL ]]; then LC_ALL=$USER_LC_ALL; else unset LC_ALL; fi
+    if ((EUID != 0)); then
+        command -v sudo >/dev/null 2>&1 || die "this needs root, and sudo is not installed. Run $PROG as root."
+        info "Writing USB sticks and reading discs needs administrator rights, so sudo may ask for your password."
+        exec sudo -- "$BASH" "$SELF" menu
+    fi
+    # The menu itself sets up nothing that needs undoing, and a wrong answer must not end it.
+    set +eE
+    menu_traps
+    # the user's character set, so that names like "Bücher" can be typed; the rest stays "C"
+    export LC_CTYPE=${LC_ALL:-${LC_CTYPE:-${LANG:-C.UTF-8}}} LANG=C
+    unset LC_ALL LC_NUMERIC LC_COLLATE LC_TIME LC_MESSAGES
+    MENU_HOME=${HOME:-/root}
+    if [[ -n ${SUDO_USER:-} ]]; then
+        MENU_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+        [[ -d $MENU_HOME ]] || MENU_HOME=/root
+    fi
+    export HOME=$MENU_HOME      # so that Tab completes "~/" to the user's own folder
+    while :; do
+        step "$PROG $VERSION"
+        option 1 "Write an ISO to a USB stick"
+        option 2 "Check an ISO (checksum, signature)"
+        option 3 "Make an ISO from a folder"
+        option 4 "Copy a CD or DVD to an ISO"
+        option 5 "Compare a USB stick with an ISO"
+        option 6 "Show what is in an ISO"
+        option h "help"
+        option q "quit"
+        ask "Your choice: "
+        case $ANSWER in
+            1) menu_write ;;
+            2) menu_verify ;;
+            3) menu_create ;;
+            4) menu_backup ;;
+            5) menu_compare ;;
+            6) pick_iso "Which ISO do you want to look at?" && run_job info -- "$ISO" ;;
+            h | H) usage >&2; ask "Press Enter to go back to the menu. " ;;
+            q | Q) exit 0 ;;
+            "") ;;
+            *) info "Please type one of the numbers or letters above." ;;
+        esac
+    done
+}
+
+usage() {
+    cat <<EOF
+$PROG $VERSION - write, check, make and back up ISO images, on Linux
+
+Usage:
+       $PROG                      opens a menu for everything below
+  sudo $PROG write  ISO DEVICE     [--check SHA256|SUMSFILE] [--no-verify] [--dd] [--yes] [--force]
+       $PROG verify ISO [CHECKSUM|SUMSFILE] [SIGNATURE] [KEYFILE] [DEVICE]
+                                   [--sig FILE] [--key FILE] [--fingerprint FPR] [--files]
+       $PROG create FOLDER ISO     [--label NAME] [--no-boot] [--overwrite]
+  sudo $PROG backup DRIVE ISO      [--rescue] [--no-verify] [--overwrite]
+       $PROG info   ISO|DEVICE
+       $PROG list
+
+DEVICE is the whole USB stick, e.g. /dev/sdb (see '$PROG list'). DRIVE is a
+CD/DVD drive, e.g. /dev/sr0.
+
+write    Puts the ISO on the stick and reads it back to check it. The system
+         disk is refused, and you have to type the stick's name before it is erased.
+         Linux and other hybrid ISOs are copied byte for byte. Windows ISOs get an
+         MBR stick with one FAT32 partition holding the ISO's files (boots on UEFI);
+         an install.wim/.esd over 4 GB is split into install.swm parts.
+           --check X         first check the ISO against a published SHA256 or a
+                             checksum file (SHA256SUMS); nothing is erased if it differs
+           --no-verify       don't read the stick back
+           --dd              copy a Windows ISO byte for byte anyway (it won't boot)
+           --tempdir DIR     where a Windows install.esd is converted before splitting
+                             (default /var/tmp; needs about twice its size)
+           --yes, -y         don't ask (careful!)
+           --force           allow targets that look like internal disks or are over 2 TB
+
+verify   Checks the ISO. Give any of these, in any order; the kind of each file is
+         recognised from its contents:
+           CHECKSUM          the SHA256 (or SHA512, SHA1, MD5) from the download page
+           SUMSFILE          a checksum file such as SHA256SUMS, sha256sum.txt or
+                             x.iso.sha256 (clear-signed files are checked too)
+           SIGNATURE         a GPG signature (.gpg/.sig/.asc) of the checksum file, or
+                             of the ISO itself when no checksum file is given
+           KEYFILE           the publisher's public key. Without one, your own GPG
+                             keyring and this computer's distribution keys are used
+                             (Ubuntu's ISO signing key comes with Ubuntu and Mint).
+           DEVICE            a USB stick: does it hold this ISO? (needs sudo)
+           --fingerprint F   only accept a signature made with this key
+           --files           also check the files inside the ISO against its own
+                             md5sum.txt / sha256sum.txt (needs sudo)
+         With nothing to compare, it prints the ISO's SHA256.
+
+create   Makes an ISO from a folder (Rock Ridge + Joliet; ISO 9660 level 3, so files
+         over 4 GB work). It boots when the folder has boot files: isolinux, GRUB
+         (boot/grub/i386-pc/eltorito.img), an EFI image, or EFI/BOOT/BOOT*.EFI (a
+         UEFI image is made from it), and Windows (boot/etfsboot.com,
+         efi/microsoft/boot/efisys.bin). Linux trees also get USB boot code. The
+         label is taken from the boot menu (CDLABEL=, archisolabel=) when it names
+         one, else from the folder name. Every file is checked in the new ISO, and
+         ISO.sha256 is written next to it. Windows trees with files over 4 GB get a
+         UDF filesystem (with genisoimage).
+           --label NAME      disc label (up to 32 characters)
+           --no-boot         a plain data disc
+           --overwrite       replace an existing ISO
+
+backup   Copies a data CD/DVD to an ISO (exactly the size the disc says it has),
+         then reads the disc again and compares. ISO.sha256 is written next to it.
+           --rescue          use ddrescue for scratched discs: retries bad spots,
+                             keeps what it can read; run again to carry on
+           --no-verify       read the disc only once
+           --overwrite       replace an existing ISO
+
+Exit codes: 0 = all good, 3 = stopped with an error or a check failed,
+130/143 = interrupted.
+EOF
+}
+
+parse_opts() {
+    POS=()
+    while (($#)); do
+        case $1 in
+            -y | --yes) ASSUME_YES=1; shift ;;
+            --force) FORCE=1; shift ;;
+            --no-verify) NO_VERIFY=1; shift ;;
+            --overwrite) OVERWRITE=1; shift ;;
+            --dd) METHOD=dd; shift ;;
+            --files) if [[ ${SUB:-} == write ]]; then METHOD=files; else FILES_CHECK=1; fi; shift ;;
+            --check) [[ $# -ge 2 ]] || die "--check needs a checksum or a checksum file"; CHECK=$2; shift 2 ;;
+            --check=*) CHECK=${1#*=}; shift ;;
+            --sig | --signature) [[ $# -ge 2 ]] || die "$1 needs a file"; SIGS+=("$2"); shift 2 ;;
+            --sig=* | --signature=*) SIGS+=("${1#*=}"); shift ;;
+            --key) [[ $# -ge 2 ]] || die "--key needs a file"; KEYS+=("$2"); shift 2 ;;
+            --key=*) KEYS+=("${1#*=}"); shift ;;
+            --fingerprint) [[ $# -ge 2 ]] || die "--fingerprint needs a key fingerprint"; FPRS+=("$2"); shift 2 ;;
+            --fingerprint=*) FPRS+=("${1#*=}"); shift ;;
+            --label) [[ $# -ge 2 ]] || die "--label needs a name"; LABEL=$2; shift 2 ;;
+            --label=*) LABEL=${1#*=}; shift ;;
+            --no-boot) NO_BOOT=1; shift ;;
+            --rescue) RESCUE=1; shift ;;
+            --tempdir) [[ $# -ge 2 ]] || die "--tempdir needs a folder"; TEMP_BASE=$2; shift 2 ;;
+            --tempdir=*) TEMP_BASE=${1#*=}; shift ;;
+            -h | --help) usage; exit 0 ;;
+            --) shift; POS+=("$@"); break ;;
+            -*) die "unknown option: $1 (see $PROG --help)" ;;
+            *) POS+=("$1"); shift ;;
+        esac
+    done
+    [[ -z $TEMP_BASE ]] || TEMP_BASE=$(readlink -m -- "$TEMP_BASE")
+    return 0
+}
+
+SUB=""
+main() {
+    if (($# == 0)); then
+        if [[ -t 0 && -t 2 ]]; then cmd_menu; fi
+        usage
+        exit 1
+    fi
+    SUB=$1
+    shift
+    case $SUB in
+        write | burn | flash) SUB=write ;;
+        check) SUB=verify ;;
+        make | mkiso) SUB=create ;;
+        rip | copy) SUB=backup ;;
+    esac
+    parse_opts "$@"
+    case $SUB in
+        write) cmd_write ;;
+        verify) cmd_verify ;;
+        create) cmd_create ;;
+        backup) cmd_backup ;;
+        info) cmd_info ;;
+        list) cmd_list ;;
+        menu) cmd_menu ;;
+        -h | --help | help) usage ;;
+        -V | --version | version) echo "$PROG $VERSION" ;;
+        *) usage; die "unknown command: $SUB" ;;
+    esac
+}
+
+main "$@"

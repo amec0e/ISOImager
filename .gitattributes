@@ -1,0 +1,4 @@
+# The Linux script and the tests must keep Unix line endings.
+isoimager text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
